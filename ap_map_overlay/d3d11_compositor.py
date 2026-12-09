@@ -1593,13 +1593,15 @@ class D3D11GpuEngine:
         # 2. Enqueue top-left minimap ROI staging copy BEFORE mapping `tex_down_stage` (eliminates double GPU stall!)
         sy_scale = vh / 1080.0
         sx_scale = vw / 1920.0
+        max_scale = max(sx_scale, sy_scale)
+        uw_pad_x = max(0.0, (vw - vh * (16.0 / 9.0)) * 0.5) if (vw / float(vh)) > 1.82 else 0.0
         if big_map_fast_hint and not read_overworld_probes:
-            # While actively panning Big Map, we only need [0..164*sx, 0..142*sy] for 1st-frame Big-Map close detection
-            mm_w = min(vw, max(64, int(math.ceil(172.0 * sx_scale))))
-            mm_h = min(vh, max(64, int(math.ceil(150.0 * sy_scale))))
+            # Cover 16:9, 16:10 (e.g. 2560x1600) and 21:9 ultrawide minimap chevron zones on frame #1
+            mm_w = min(vw, max(64, int(math.ceil(uw_pad_x + 196.0 * max_scale))))
+            mm_h = min(vh, max(64, int(math.ceil(176.0 * max_scale))))
         else:
-            mm_w = min(vw, max(64, int(math.ceil(282.0 * sx_scale))))
-            mm_h = min(vh, max(64, int(math.ceil(262.0 * sy_scale))))
+            mm_w = min(vw, max(64, int(math.ceil(uw_pad_x + 282.0 * max_scale))))
+            mm_h = min(vh, max(64, int(math.ceil(262.0 * max_scale))))
 
         boss_w, boss_h = 0, 0
         f_w, f_h = 0, 0
@@ -1659,8 +1661,10 @@ class D3D11GpuEngine:
         vw, vh = self._vp_size
         sy_scale = vh / 1080.0
         sx_scale = vw / 1920.0
-        mm_w = min(vw, max(64, int(math.ceil(282.0 * sx_scale))))
-        mm_h = min(vh, max(64, int(math.ceil(262.0 * sy_scale))))
+        max_scale = max(sx_scale, sy_scale)
+        uw_pad_x = max(0.0, (vw - vh * (16.0 / 9.0)) * 0.5) if (vw / float(vh)) > 1.82 else 0.0
+        mm_w = min(vw, max(64, int(math.ceil(uw_pad_x + 282.0 * max_scale))))
+        mm_h = min(vh, max(64, int(math.ceil(262.0 * max_scale))))
         boss_w, boss_h = 0, 0
         f_w, f_h = 0, 0
         if read_overworld_probes:

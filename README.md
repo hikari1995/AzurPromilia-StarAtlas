@@ -1,6 +1,6 @@
 <div align="center">
   <img src="ap_map_overlay/static/assets/lumi_icon.png" width="96" height="96" alt="星图图标" />
-  <h1>蓝色星原领航台 · 星图 (StarAtlas) v1.0.0</h1>
+  <h1>蓝色星原领航台 · 星图 (StarAtlas) v1.0.1</h1>
   <p><b>面向《蓝色星原：旅谣》的纯视觉免费开源桌面领航台 · 主打零打扰原生游戏体验</b></p>
   <p>
     <sub>作者：<b>天之圣杯hikari</b> · 永久免费开源 · 严禁任何形式的倒卖与收费打包 · QQ 交流群：<b>535714492</b></sub>
@@ -58,7 +58,7 @@
 ## 快速上手
 
 ### 方式一：下载绿色免安装版（推荐普通玩家）
-1. 下载绿色免安装压缩包 `AzurPromilia-StarAtlas-v1.0.0-win64.zip` 并完整解压到普通文件夹：
+1. 下载绿色免安装压缩包 `AzurPromilia-StarAtlas-v1.0.1-win64.zip` 并完整解压到普通文件夹：
    - **GitHub Releases 下载**：前往本仓库右侧 **[Releases](../../releases)** 页面下载；
    - **百度网盘备用分流（国内直连）**：[点击下载](https://pan.baidu.com/s/1TSFuTHuVSz-GMEjxq4MLzg?pwd=3i2q)（提取码：`3i2q`）；
 2. 双击 **`蓝色星原领航台.exe`**（首次启动会请求管理员权限以对齐游戏窗口热键，点「是」即可；若 Windows SmartScreen 提示未知发布者，点击「更多信息 -> 仍要运行」）；

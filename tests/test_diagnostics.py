@@ -144,7 +144,7 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(crashes), 2)
         for path in crashes:
             s = path.read_text(encoding="utf-8")
-            for term in ("Traceback (most recent call last)", " in fail", "ValueError", "v1.0.0", "<USER>"):
+            for term in ("Traceback (most recent call last)", " in fail", "ValueError", app_meta.APP_VERSION, "<USER>"):
                 self.assertIn(term, s)
             self.assertNotIn("CrashOwner", s)
         runtime = (out / diag.RUNTIME).read_text(encoding="utf-8")

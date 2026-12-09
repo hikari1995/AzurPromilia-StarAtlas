@@ -63,19 +63,19 @@ _MINIMAP_CHEVRONS = _build_minimap_chevrons()
 _BIGMAP_ARROWS = _build_bigmap_arrow_shapes()
 
 
-def detect_minimap_player_heading(
-    frame_bgr: np.ndarray, full_size: tuple[int, int] | None = None
-) -> float | None:
-    """Return player heading (0..360 deg) if and only if the overworld minimap gold chevron is visible."""
-    if full_size is not None:
-        w, h = full_size
-    else:
-        h, w = frame_bgr.shape[:2]
-    if h < 200 or w < 320:
-        return None
-    y0, y1 = round(105 * h / 1080), round(142 * h / 1080)
-    x0, x1 = round(127 * w / 1920), round(164 * w / 1920)
-    if y1 > frame_bgr.shape[0] or x1 > frame_bgr.shape[1]:
+def _probe_minimap_arrow_at(
+    frame_bgr: np.ndarray,
+    cx_est: float,
+    cy_est: float,
+    u_scale: float,
+    *,
+    min_iou: float = 0.56,
+) -> tuple[float, float, float, float] | None:
+    """Check one candidate 37*u_scale square around (cx_est, cy_est); returns (heading_deg, cx, cy, u_scale)."""
+    half = 18.5 * u_scale
+    x0, x1 = round(cx_est - half), round(cx_est + half)
+    y0, y1 = round(cy_est - half), round(cy_est + half)
+    if x0 < 0 or y0 < 0 or y1 > frame_bgr.shape[0] or x1 > frame_bgr.shape[1] or (x1 - x0) < 12 or (y1 - y0) < 12:
         return None
     crop = frame_bgr[y0:y1, x0:x1, :3]
     if crop.size == 0:
@@ -103,9 +103,120 @@ def detect_minimap_player_heading(
             bearing = math.degrees(math.atan2(dx, -dy))
             scores = scores + 0.10 * np.cos(np.radians(np.arange(0, 360, 2) - bearing))
     best = int(scores.argmax())
-    if float(scores[best]) < 0.56:
+    if float(scores[best]) < min_iou:
         return None
-    return float(2 * best)
+    real_cx = x0 + (float(centers[idx][0]) + 0.5) * ((x1 - x0) / 37.0)
+    real_cy = y0 + (float(centers[idx][1]) + 0.5) * ((y1 - y0) / 37.0)
+    return float(2 * best), real_cx, real_cy, float(u_scale)
+
+
+def _wide_search_minimap_arrow(
+    frame_bgr: np.ndarray,
+    full_w: int,
+    full_h: int,
+    u_scale: float,
+) -> tuple[float, float, float, float] | None:
+    """Fallback top-left search for non-16:9 aspect ratios (16:10 / 21:9 / custom HUD margins)."""
+    u_min = min(full_w / 1920.0, full_h / 1080.0)
+    u_max = max(full_w / 1920.0, full_h / 1080.0)
+    pad_x = max(0.0, (full_w - full_h * (16.0 / 9.0)) * 0.5)
+    rx0 = max(0, round(45.0 * u_min))
+    ry0 = max(0, round(40.0 * u_min))
+    rx1 = min(frame_bgr.shape[1], round(pad_x + 260.0 * u_max))
+    ry1 = min(frame_bgr.shape[0], round(240.0 * u_max))
+    if rx1 - rx0 < 40 or ry1 - ry0 < 40:
+        return None
+    roi = frame_bgr[ry0:ry1, rx0:rx1, :3]
+    rw = max(24, round((rx1 - rx0) / max(0.25, u_scale)))
+    rh = max(24, round((ry1 - ry0) / max(0.25, u_scale)))
+    scaled = cv2.resize(roi, (rw, rh), interpolation=cv2.INTER_AREA if u_scale >= 1.0 else cv2.INTER_LINEAR)
+    hsv = cv2.cvtColor(scaled, cv2.COLOR_BGR2HSV)
+    ink = cv2.inRange(hsv, (8, 76, 203), (29, 255, 255))
+    _, labels, stats, centers = cv2.connectedComponentsWithStats(ink)
+    hits: list[tuple[float, float, float, float]] = []
+    for i in range(1, len(stats)):
+        if not (24 <= stats[i, 4] <= 105):
+            continue
+        cx, cy = np.rint(centers[i]).astype(int)
+        if cx < 9 or cy < 9 or cx + 10 > rw or cy + 10 > rh:
+            continue
+        body = labels[cy - 9 : cy + 10, cx - 9 : cx + 10] == i
+        inter = (_MINIMAP_CHEVRONS & body).sum(axis=(1, 2))
+        scores = inter / (_MINIMAP_CHEVRONS.sum(axis=(1, 2)) + body.sum() - inter + 1e-6)
+        best = int(scores.argmax())
+        sc = float(scores[best])
+        if sc < 0.62:
+            continue
+        real_cx = rx0 + (float(centers[i][0]) + 0.5) * ((rx1 - rx0) / float(rw))
+        real_cy = ry0 + (float(centers[i][1]) + 0.5) * ((ry1 - ry0) / float(rh))
+        # Confirm via exact centered probe at the discovered coordinates
+        refined = _probe_minimap_arrow_at(frame_bgr, real_cx, real_cy, u_scale, min_iou=0.60)
+        if refined is not None:
+            hits.append(refined)
+    return hits[0] if len(hits) == 1 else None
+
+
+def locate_minimap_player_arrow(
+    frame_bgr: np.ndarray,
+    full_size: tuple[int, int] | None = None,
+    *,
+    hint: tuple[float, float, float] | None = None,
+) -> tuple[float, float, float, float] | None:
+    """Locate the overworld minimap gold chevron across 16:9, 16:10, 21:9 & ultrawide resolutions.
+    Returns (heading_deg, cx, cy, ui_scale) in viewport pixel coordinates, or None.
+    """
+    if full_size is not None:
+        w, h = full_size
+    else:
+        h, w = frame_bgr.shape[:2]
+    if h < 200 or w < 320:
+        return None
+
+    ratio = w / float(h)
+    u_w = w / 1920.0
+    u_h = h / 1080.0
+    if abs(ratio - (16.0 / 9.0)) <= 0.025:
+        return _probe_minimap_arrow_at(frame_bgr, 145.5 * u_w, 123.5 * u_h, u_h)
+
+    # Non-16:9 (16:10 laptops like 2560x1600, 21:9 ultrawide like 3440x1440, etc.)
+    u_min = min(u_w, u_h)
+    candidates: list[tuple[float, float, float]] = []
+    if hint is not None:
+        candidates.append(hint)
+    # 1. Equal-aspect top-left anchor (Unity/UE Expand/Match-Min: standard on 16:10 & 21:9)
+    candidates.append((145.5 * u_min, 123.5 * u_min, u_min))
+    # 2. Height-matched top-left anchor
+    candidates.append((145.5 * u_h, 123.5 * u_h, u_h))
+    # 3. Independent X/Y stretched anchor
+    candidates.append((145.5 * u_w, 123.5 * u_h, u_min))
+    # 4. Ultrawide 16:9 centered HUD safe-zone anchor
+    if ratio > (16.0 / 9.0) + 0.025:
+        pad_x = (w - h * (16.0 / 9.0)) * 0.5
+        candidates.append((pad_x + 145.5 * u_h, 123.5 * u_h, u_h))
+
+    seen: list[tuple[float, float, float]] = []
+    for cx_e, cy_e, us in candidates:
+        if any(abs(cx_e - scx) < 2.0 and abs(cy_e - scy) < 2.0 and abs(us - su) < 0.02 for scx, scy, su in seen):
+            continue
+        seen.append((cx_e, cy_e, us))
+        res = _probe_minimap_arrow_at(frame_bgr, cx_e, cy_e, us)
+        if res is not None:
+            return res
+
+    # 5. Broad top-left fallback scan (handles custom HUD margins or other non-standard scaling)
+    for us in (u_min, u_h) if abs(u_min - u_h) > 0.02 else (u_min,):
+        found = _wide_search_minimap_arrow(frame_bgr, w, h, us)
+        if found is not None:
+            return found
+    return None
+
+
+def detect_minimap_player_heading(
+    frame_bgr: np.ndarray, full_size: tuple[int, int] | None = None
+) -> float | None:
+    """Return player heading (0..360 deg) if and only if the overworld minimap gold chevron is visible."""
+    res = locate_minimap_player_arrow(frame_bgr, full_size=full_size)
+    return res[0] if res is not None else None
 
 
 def detect_bigmap_player_arrow(frame_bgr: np.ndarray) -> tuple[float, float, float] | None:
@@ -197,6 +308,9 @@ class VisionSnapshot:
     player_heading_deg: float = 0.0
     minimap_confidence: float = 0.0
     mm_1080_px_per_native: float = 0.0
+    minimap_cx: float = 0.0
+    minimap_cy: float = 0.0
+    minimap_ui_scale: float = 0.0
     big_map_view: BigMapView | None = None
     big_map_open_mono: float = 0.0
     capture_cursor_xy: tuple[int, int] = (0, 0)
@@ -736,6 +850,8 @@ class VisionEngine:
         self._cold_scale_cursor: int = 0
         self._last_bigmap_hint: tuple[int, float, float, float] | None = None
         self._cold_candidate: tuple[int, float, float, float] | None = None
+        self._mm_geom_hint: tuple[float, float, float] | None = None
+        self._mm_geom_res: tuple[int, int] = (0, 0)
 
         # Auto-verification observation state & undo suppression set
         self._obs_state: dict[str, dict[str, Any]] = {}
@@ -1045,10 +1161,17 @@ class VisionEngine:
         vh = max(64, (vh // 4) * 4)
         full_sz = (vw, vh)
 
-        heading = detect_minimap_player_heading(mm_bgra, full_size=full_sz)
-        if heading is not None:
+        if self._mm_geom_res != full_sz:
+            self._mm_geom_hint = None
+            self._mm_geom_res = full_sz
+        mm_arrow = locate_minimap_player_arrow(mm_bgra, full_size=full_sz, hint=self._mm_geom_hint)
+        if mm_arrow is not None:
+            heading, mm_cx, mm_cy, mm_u = mm_arrow
+            self._mm_geom_hint = (mm_cx, mm_cy, mm_u)
             self._reset_bigmap_state()
-            pos_res = self._track_overworld_minimap(mm_bgra, full_size=full_sz, mono_now=mono_now)
+            pos_res = self._track_overworld_minimap(
+                mm_bgra, full_size=full_sz, mono_now=mono_now, mm_geom=(mm_cx, mm_cy, mm_u)
+            )
             nearby_debug: list[dict[str, Any]] = []
             track_ms = (time.perf_counter() - t_track0) * 1000.0
             fixed_pos: tuple[int, float, float] | None = None
@@ -1064,7 +1187,7 @@ class VisionEngine:
                     z7y = 3072.0 + npy if aid == 200000 else npy
                     mm_px_nat = self._compute_mm_1080_px_per_native(aid)
                     nearby_debug = self._run_minimap_auto_verifier(
-                        mm_bgra, aid, wx, wz, score, now, full_size=full_sz, probes=probes
+                        mm_bgra, aid, wx, wz, score, now, full_size=full_sz, probes=probes, mm_geom=(mm_cx, mm_cy, mm_u)
                     )
                     self._snapshot = VisionSnapshot(
                         frame_id=self._frame_seq,
@@ -1090,6 +1213,9 @@ class VisionEngine:
                         player_heading_deg=round(heading, 1),
                         minimap_confidence=round(score, 3),
                         mm_1080_px_per_native=mm_px_nat,
+                        minimap_cx=round(mm_cx, 2),
+                        minimap_cy=round(mm_cy, 2),
+                        minimap_ui_scale=round(mm_u, 4),
                         big_map_view=None,
                         nearby_candidates=tuple(nearby_debug),
                     )
@@ -1123,6 +1249,9 @@ class VisionEngine:
                             player_heading_deg=round(heading, 1),
                             minimap_confidence=0.0,
                             mm_1080_px_per_native=self._compute_mm_1080_px_per_native(c_aid),
+                            minimap_cx=round(mm_cx, 2),
+                            minimap_cy=round(mm_cy, 2),
+                            minimap_ui_scale=round(mm_u, 4),
                             big_map_view=None,
                         )
                     else:
@@ -1151,6 +1280,9 @@ class VisionEngine:
                             player_heading_deg=round(heading, 1),
                             minimap_confidence=0.0,
                             mm_1080_px_per_native=prev.mm_1080_px_per_native,
+                            minimap_cx=round(mm_cx, 2),
+                            minimap_cy=round(mm_cy, 2),
+                            minimap_ui_scale=round(mm_u, 4),
                             big_map_view=None,
                         )
             if fixed_pos is not None:
@@ -1284,12 +1416,17 @@ class VisionEngine:
         vh, vw = frame_bgr.shape[:2]
 
         # 0.08ms top-left corner minimap check guarantees instant 1st-frame switch when closing Big Map!
-        heading = detect_minimap_player_heading(frame_bgr)
+        if self._mm_geom_res != (vw, vh):
+            self._mm_geom_hint = None
+            self._mm_geom_res = (vw, vh)
+        mm_arrow = locate_minimap_player_arrow(frame_bgr, hint=self._mm_geom_hint)
 
-        if heading is not None:
+        if mm_arrow is not None:
+            heading, mm_cx, mm_cy, mm_u = mm_arrow
+            self._mm_geom_hint = (mm_cx, mm_cy, mm_u)
             # === MODE 1: OVERWORLD MINIMAP TRACKING & TRI-STATE AUTO-VERIFY ===
             self._reset_bigmap_state()
-            pos_res = self._track_overworld_minimap(frame_bgr, mono_now=mono_now)
+            pos_res = self._track_overworld_minimap(frame_bgr, mono_now=mono_now, mm_geom=(mm_cx, mm_cy, mm_u))
             nearby_debug: list[dict[str, Any]] = []
             fixed_pos_cpu: tuple[int, float, float] | None = None
             with self._lock:
@@ -1303,7 +1440,9 @@ class VisionEngine:
                     z7x = 3072.0 + npx if aid == 200000 else npx
                     z7y = 3072.0 + npy if aid == 200000 else npy
                     mm_px_nat = self._compute_mm_1080_px_per_native(aid)
-                    nearby_debug = self._run_minimap_auto_verifier(frame_bgr, aid, wx, wz, score, now)
+                    nearby_debug = self._run_minimap_auto_verifier(
+                        frame_bgr, aid, wx, wz, score, now, mm_geom=(mm_cx, mm_cy, mm_u)
+                    )
                     self._snapshot = VisionSnapshot(
                         frame_id=self._frame_seq,
                         timestamp=now,
@@ -1324,6 +1463,9 @@ class VisionEngine:
                         player_heading_deg=round(heading, 1),
                         minimap_confidence=round(score, 3),
                         mm_1080_px_per_native=mm_px_nat,
+                        minimap_cx=round(mm_cx, 2),
+                        minimap_cy=round(mm_cy, 2),
+                        minimap_ui_scale=round(mm_u, 4),
                         big_map_view=None,
                         nearby_candidates=tuple(nearby_debug),
                     )
@@ -1353,6 +1495,9 @@ class VisionEngine:
                             player_heading_deg=round(heading, 1),
                             minimap_confidence=0.0,
                             mm_1080_px_per_native=self._compute_mm_1080_px_per_native(c_aid),
+                            minimap_cx=round(mm_cx, 2),
+                            minimap_cy=round(mm_cy, 2),
+                            minimap_ui_scale=round(mm_u, 4),
                             big_map_view=None,
                         )
                     else:
@@ -1377,6 +1522,9 @@ class VisionEngine:
                             player_heading_deg=round(heading, 1),
                             minimap_confidence=0.0,
                             mm_1080_px_per_native=prev.mm_1080_px_per_native,
+                            minimap_cx=round(mm_cx, 2),
+                            minimap_cy=round(mm_cy, 2),
+                            minimap_ui_scale=round(mm_u, 4),
                             big_map_view=None,
                         )
             if fixed_pos_cpu is not None:
@@ -2186,12 +2334,21 @@ class VisionEngine:
     # Overworld Minimap Localization (Local Tracking + Cold-Start Global Search)
     # -------------------------------------------------------------------------
     def _extract_minimap_137(
-        self, frame_bgr: np.ndarray, full_size: tuple[int, int] | None = None
+        self,
+        frame_bgr: np.ndarray,
+        full_size: tuple[int, int] | None = None,
+        mm_geom: tuple[float, float, float] | None = None,
     ) -> np.ndarray | None:
-        w, h = full_size if full_size is not None else (frame_bgr.shape[1], frame_bgr.shape[0])
-        y0, y1 = round(55 * h / 1080), round(192 * h / 1080)
-        x0, x1 = round(77 * w / 1920), round(214 * w / 1920)
-        if y1 > frame_bgr.shape[0] or x1 > frame_bgr.shape[1]:
+        if mm_geom is not None:
+            cx, cy, u = mm_geom
+            half = 68.5 * u
+            y0, y1 = max(0, round(cy - half)), min(frame_bgr.shape[0], round(cy + half))
+            x0, x1 = max(0, round(cx - half)), min(frame_bgr.shape[1], round(cx + half))
+        else:
+            w, h = full_size if full_size is not None else (frame_bgr.shape[1], frame_bgr.shape[0])
+            y0, y1 = round(55 * h / 1080), round(192 * h / 1080)
+            x0, x1 = round(77 * w / 1920), round(214 * w / 1920)
+        if y1 > frame_bgr.shape[0] or x1 > frame_bgr.shape[1] or (y1 - y0) < 40 or (x1 - x0) < 40:
             return None
         region = frame_bgr[y0:y1, x0:x1, :3]
         if region.size == 0:
@@ -2201,13 +2358,20 @@ class VisionEngine:
         )
 
     def _extract_minimap_full_246(
-        self, frame_bgr: np.ndarray, full_size: tuple[int, int] | None = None
+        self,
+        frame_bgr: np.ndarray,
+        full_size: tuple[int, int] | None = None,
+        mm_geom: tuple[float, float, float] | None = None,
     ) -> np.ndarray | None:
         """Extract the FULL minimap circle (r_1080=92px / r_1440=122.7px, ~52.5m radius) at crisp 246x246 resolution."""
-        w, h = full_size if full_size is not None else (frame_bgr.shape[1], frame_bgr.shape[0])
-        cy = 123.5 * h / 1080.0
-        cx = 145.5 * w / 1920.0
-        r = 92.0 * h / 1080.0
+        if mm_geom is not None:
+            cx, cy, u = mm_geom
+            r = 92.0 * u
+        else:
+            w, h = full_size if full_size is not None else (frame_bgr.shape[1], frame_bgr.shape[0])
+            cy = 123.5 * h / 1080.0
+            cx = 145.5 * w / 1920.0
+            r = 92.0 * h / 1080.0
         y0, y1 = max(0, round(cy - r)), min(frame_bgr.shape[0], round(cy + r))
         x0, x1 = max(0, round(cx - r)), min(frame_bgr.shape[1], round(cx + r))
         region = frame_bgr[y0:y1, x0:x1, :3]
@@ -2312,10 +2476,15 @@ class VisionEngine:
         return query
 
     def _track_overworld_minimap(
-        self, frame_bgr: np.ndarray, full_size: tuple[int, int] | None = None, *, mono_now: float | None = None
+        self,
+        frame_bgr: np.ndarray,
+        full_size: tuple[int, int] | None = None,
+        *,
+        mono_now: float | None = None,
+        mm_geom: tuple[float, float, float] | None = None,
     ) -> tuple[int, float, float, float] | None:
         t_mono = time.perf_counter() if mono_now is None else mono_now
-        mm_bgr = self._extract_minimap_137(frame_bgr, full_size=full_size)
+        mm_bgr = self._extract_minimap_137(frame_bgr, full_size=full_size, mm_geom=mm_geom)
         if mm_bgr is None:
             return None
         query = self._prepare_clean_minimap_query(mm_bgr)
@@ -2622,6 +2791,7 @@ class VisionEngine:
         *,
         full_size: tuple[int, int] | None = None,
         probes: dict[str, np.ndarray] | None = None,
+        mm_geom: tuple[float, float, float] | None = None,
     ) -> list[dict[str, Any]]:
         if loc_score < 0.43:
             self._obs_state.clear()
@@ -2644,7 +2814,7 @@ class VisionEngine:
             self._is_safe_on_spot_empty_screen(frame_bgr, probes=probes, full_h=fh) if is_standing_still else False
         )
 
-        mm_246 = self._extract_minimap_full_246(frame_bgr, full_size=full_size)
+        mm_246 = self._extract_minimap_full_246(frame_bgr, full_size=full_size, mm_geom=mm_geom)
         if mm_246 is None or area_id not in self._atlas_bgr:
             return []
 

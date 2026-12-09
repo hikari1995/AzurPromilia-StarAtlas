@@ -64,7 +64,7 @@ class UpdateTests(unittest.TestCase):
         self.server.release = threading.Event()
         self.server.release.set()
         self.server.status = 200
-        self.reply("1.0.0")
+        self.reply(APP_VERSION.lstrip("v"))
         self.port = self.server.server_port
         self.assertNotEqual(self.port, 18765)
         self.endpoint = f"http://127.0.0.1:{self.port}/v1/check"
@@ -139,11 +139,11 @@ class UpdateTests(unittest.TestCase):
         (path, headers), = self.server.calls
         self.assertEqual(urlsplit(path).path, "/v1/check")
         self.assertEqual(parse_qs(urlsplit(path).query), {"v": [APP_VERSION], "cid": [self.db.install_id]})
-        self.assertEqual(headers["User-Agent"], "XingtuDesktop/1.0.0")
+        self.assertEqual(headers["User-Agent"], f"XingtuDesktop/{APP_VERSION.lstrip('v')}")
         self.assertFalse({"cookie", "referer", "authorization"}.intersection(k.lower() for k in headers))
 
     def test_current_and_older_release(self):
-        for version in ["v1.0.0", "0.9.9", "1.0.0-rc.1"]:
+        for version in [APP_VERSION, "0.9.9", f"{APP_VERSION}-rc.1"]:
             self.reply(version)
             self.assertEqual(updates.check_for_update(self.db), updates.UpdateResult("current", APP_VERSION))
 
@@ -207,7 +207,7 @@ class UpdateTests(unittest.TestCase):
         hub = self.window()
         hub.update_btn.click()
         self.wait_for(lambda: not hub.update_busy)
-        self.assertEqual(hub.update_feedback.text(), "已是最新版本 v1.0.0")
+        self.assertEqual(hub.update_feedback.text(), f"已是最新版本 {APP_VERSION}")
         self.server.received.clear()
         self.server.release.clear()
         start = time.monotonic()

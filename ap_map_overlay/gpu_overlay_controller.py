@@ -884,6 +884,7 @@ class D3D11FrameLockedOverlay:
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
             )
             if was_overlay_fg and return_focus_hwnd:
+                self._focus_grace_until = time.perf_counter() + 0.25
                 self._force_focus_window(return_focus_hwnd)
         else:
             # Remove BOTH WS_EX_TRANSPARENT and WS_EX_NOACTIVATE, then take foreground focus so the game
@@ -1479,7 +1480,9 @@ class D3D11FrameLockedOverlay:
     ) -> None:
         if self.gps is None or not snap.player_known:
             return
-        mm_px_nat = (snap.mm_1080_px_per_native * (h / 1080.0)) if snap.mm_1080_px_per_native > 0 else None
+        mm_u = snap.minimap_ui_scale if snap.minimap_ui_scale > 0 else min(w / 1920.0, h / 1080.0)
+        mm_px_nat = (snap.mm_1080_px_per_native * mm_u) if snap.mm_1080_px_per_native > 0 else None
+        mm_ctr = (snap.minimap_cx, snap.minimap_cy) if (snap.minimap_cx > 0 and snap.minimap_cy > 0) else None
         ov = self.gps.compute_minimap_overlay(
             snap.active_area_id,
             snap.player_wx,
@@ -1487,6 +1490,8 @@ class D3D11FrameLockedOverlay:
             int(round(w)),
             int(round(h)),
             mm_px_per_native=mm_px_nat,
+            minimap_center=mm_ctr,
+            minimap_scale=mm_u,
         )
         if ov is None:
             return
@@ -1597,9 +1602,14 @@ class D3D11FrameLockedOverlay:
         else:
             u0, v0, u1, v1, pw, ph = baker.atlas.entries[key]
 
-        # Place micro-pill in the clean HUD-free space immediately right of the '?' minimap button (zero overlap with J/H/area bar!)
-        px = round(250.0 * (w / 1920.0))
-        py = round(34.0 * (h / 1080.0))
+        # Place micro-pill in the clean HUD-free space immediately right of the '?' minimap button (works on 16:9, 16:10 & 21:9!)
+        if snap.minimap_cx > 0 and snap.minimap_cy > 0 and snap.minimap_ui_scale > 0:
+            px = round(snap.minimap_cx + 104.5 * snap.minimap_ui_scale)
+            py = round(snap.minimap_cy - 89.5 * snap.minimap_ui_scale)
+        else:
+            u_min = min(w / 1920.0, h / 1080.0)
+            px = round(250.0 * u_min)
+            py = round(34.0 * u_min)
         rows.append([float(px), float(py), float(pw), float(ph), u0, v0, u1, v1, 1.0, w + 64.0, 0.0, 0.0])
 
     def _append_top_capsule_instances(
@@ -1839,21 +1849,13 @@ class D3D11FrameLockedOverlay:
             self.engine.capture.client_rect = (sx, sy, cw, ch)
             fg = win32gui.GetForegroundWindow()
             is_fg = (fg == target_hwnd) or (fg == self._hwnd)
-            if not is_fg and fg == 0 and time.perf_counter() < self._focus_grace_until:
+            if not is_fg and time.perf_counter() < self._focus_grace_until:
                 is_fg = True
 
-            # Match 16:9 viewport inside 16:10 / 21:9 client window
-            target_ratio = 16.0 / 9.0
-            cur_ratio = cw / float(ch)
-            vx, vy, vw, vh = sx, sy, cw, ch
-            if abs(cur_ratio - target_ratio) > 0.028:
-                if cur_ratio < target_ratio:
-                    vh = round(cw * 9.0 / 16.0)
-                    vy = sy + (ch - vh) // 2
-                else:
-                    vw = round(ch * 16.0 / 9.0)
-                    vx = sx + (cw - vw) // 2
-            return (vx, vy, vw, vh), is_fg, (vx - sx, vy - sy)
+            # Preserve full native client rect (16:9, 16:10 e.g. 2560x1600, 21:9 ultrawide):
+            # Azur Promilia renders full-bleed native UI anchored to top-left without letterbox black bars;
+            # cropping 16:10 to 16:9 previously sliced off the top 80px of the overworld minimap!
+            return (sx, sy, cw, ch), is_fg, (0, 0)
         except Exception:
             return None
 

@@ -721,6 +721,8 @@ class GpsNavigator:
     def compute_minimap_overlay(
         self, area_id: int, player_wx: float, player_wz: float, vw: int, vh: int, *,
         mm_px_per_native: float | None = None,
+        minimap_center: tuple[float, float] | None = None,
+        minimap_scale: float | None = None,
     ) -> dict | None:
         """Raw target is a center-relative offset. Clipped target and segment are viewport coordinates."""
         state = self.get_snapshot()
@@ -729,11 +731,14 @@ class GpsNavigator:
                 or not all(math.isfinite(v) for v in (vw, vh, player_wx, player_wz))):
             return None
         proj = self._db.areas[area_id].projection
-        height_scale = vh / 1080.0
+        height_scale = float(minimap_scale) if (minimap_scale is not None and minimap_scale > 0) else (vh / 1080.0)
         scale = (height_scale / (0.58 * proj.scale)) if mm_px_per_native is None else mm_px_per_native
         if not math.isfinite(scale) or scale <= 0:
             raise ValueError("mm_px_per_native must be finite and positive")
-        cx, cy = 145.5 * vw / 1920.0, 123.5 * height_scale
+        if minimap_center is not None and minimap_center[0] > 0 and minimap_center[1] > 0:
+            cx, cy = float(minimap_center[0]), float(minimap_center[1])
+        else:
+            cx, cy = 145.5 * vw / 1920.0, 123.5 * height_scale
         radius = 85.0 * height_scale
         px, py = proj.world_to_pixel(player_wx, player_wz)
         tx, ty = (wp.native_px - px) * scale, (wp.native_py - py) * scale

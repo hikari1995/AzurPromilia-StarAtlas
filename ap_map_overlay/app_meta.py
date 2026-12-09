@@ -4,7 +4,7 @@ import sys
 
 APP_NAME = "蓝色星原领航台"
 APP_SHORT_NAME = "星图"
-APP_VERSION = "v1.0.0"
+APP_VERSION = "v1.0.1"
 ENGINE_VERSION = "1.0-d3d11-165hz-desktop"
 
 # Author & community metadata

@@ -287,7 +287,7 @@ class ReleaseHubTests(unittest.TestCase):
             self.assertIsNone(cap.match_priority("Other", name))
 
     def test_05_public_text_and_manifest(self):
-        self.assertEqual(app_meta.APP_VERSION, "v1.0.0")
+        self.assertEqual(app_meta.APP_VERSION, "v1.0.1")
         self.assertEqual(app_meta.ENGINE_VERSION, "1.0-d3d11-165hz-desktop")
         self.assertEqual(app_meta.OVERLAY_TITLE, "星图 v1.0 · 桌面165Hz")
         for name in ("ap_map_overlay/control_hub_window.py", "ap_map_overlay/app_meta.py", "run_overlay.py",
@@ -309,7 +309,7 @@ class ReleaseHubTests(unittest.TestCase):
         res = subprocess.run([sys.executable, "-X", "utf8", "scripts/build_release.py", "--check"],
                              cwd=ROOT, capture_output=True, encoding="utf-8", check=True)
         report = json.loads(res.stdout)
-        self.assertEqual(report["version"], "v1.0.0")
+        self.assertEqual(report["version"], app_meta.APP_VERSION)
         self.assertEqual((report["pois"], report["boss_portraits"], report["routes"]), (12942, 27, 7))
         resources = report["resources"]
         self.assertIn("ap_map_overlay/static/assets/sifria_bg.jpg", resources)
