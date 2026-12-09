@@ -1,0 +1,99 @@
+{
+  "area_id": 200000,
+  "scene_id": 200,
+  "name": "夏露露村",
+  "art_scene": "unity_charluluvillage_art",
+  "width": 2048,
+  "height": 2048,
+  "reference_size": [
+    1536,
+    1536
+  ],
+  "is_home": false,
+  "tiled": false,
+  "tile_grid": null,
+  "map_offset": [
+    20.0,
+    -2.2894
+  ],
+  "map_rotation": 180.0,
+  "scene_size": [
+    350.0,
+    350.0
+  ],
+  "coordinate_origin": "top_left",
+  "teleports": [
+    {
+      "id": 2000001,
+      "name": "夏露露村·星脉节点",
+      "category": "transfer_node",
+      "mark_type": 2,
+      "mark_type_name": "星脉节点",
+      "worldmap_id": 200006,
+      "pos_id": 20005,
+      "pixel": [
+        1311.36,
+        678.41
+      ],
+      "pixel_int": [
+        1311,
+        678
+      ],
+      "world_pos": [
+        -29.11,
+        22.51,
+        -61.35
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_csd.png",
+      "spawn_world_pos": [
+        -19.89,
+        22.16,
+        -56.4
+      ],
+      "spawn_pixel": [
+        1257.41,
+        707.38
+      ],
+      "spawn_pixel_int": [
+        1257,
+        707
+      ]
+    },
+    {
+      "id": 2005003,
+      "name": "委托·夏露露村",
+      "category": "commission",
+      "mark_type": 19,
+      "mark_type_name": "地区委托",
+      "worldmap_id": 200008,
+      "pos_id": 20007,
+      "pixel": [
+        1051.66,
+        1205.91
+      ],
+      "pixel_int": [
+        1052,
+        1206
+      ],
+      "world_pos": [
+        15.273,
+        17.393,
+        28.798
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_jihuisuo.png",
+      "spawn_world_pos": [
+        12.785,
+        17.034,
+        21.948
+      ],
+      "spawn_pixel": [
+        1066.22,
+        1165.82
+      ],
+      "spawn_pixel_int": [
+        1066,
+        1166
+      ]
+    }
+  ]
+}

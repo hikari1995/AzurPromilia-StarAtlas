@@ -1,0 +1,221 @@
+"""Check and build the Windows portable release using an explicit public asset manifest."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import struct
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from ap_map_overlay.app_meta import APP_NAME, APP_VERSION
+from ap_map_overlay.database import AREA_KEY_TO_ID, BOSS_PORTRAIT_ICONS, FILTER_GROUPS, MapDatabase
+
+RAW = Path("raw_apbm")
+ICONS = RAW / "maps/poi/icons"
+STATIC = Path("ap_map_overlay/static")
+README = "README_发布说明.txt"
+POI_COUNT = 12942
+PRIVATE_DIRS = {"ops_cloudflare", "state", "logs", "design_reference"}
+PRIVATE_MARKERS = ("ops_cloudflare", "admin_key", "private_token_")
+PRIVATE_BYTES = tuple(s.encode(enc) for s in PRIVATE_MARKERS for enc in ("ascii", "utf-16-le", "utf-16-be"))
+
+
+def manifest():
+    files = {STATIC / name for name in ("app.js", "style.css", "index.html", "assets/sifria_bg.jpg",
+                                        "assets/lumi_icon.png", "assets/lumi_icon.ico")}
+    files.update(RAW / "assets" / name for name in ("app.ico", "app.png", "game_boundary.json", "special_kibo_minimap.png"))
+    files.add(RAW / "maps/poi/region-exploration-data.js")
+    files.add(RAW / "maps/native/tex_minimap_200000.webp")
+    # Keep the visual reference for the player home in addition to the three POI regions.
+    for name in ("map.json", "reference.jpg"):
+        files.add(Path("native_atlas/701001") / name)
+    for key, aid in AREA_KEY_TO_ID.items():
+        for name in ("map.json", "reference.jpg"):
+            files.add(Path("native_atlas") / str(aid) / name)
+        files.add(RAW / f"maps/poi/tc-{aid}.js")
+        for scale in ("d2", "d8"):
+            files.add(RAW / f"maps/cache/{key}_z7_{scale}.png")
+    for route in ("fls-1-full", "fls-2-mini", "fls-3-boss", "xysg-1-full", "xysg-2-mini", "xysg-3-boss", "xysg-4-butterfly-bat"):
+        files.add(RAW / f"assets/routes/gzhzr-{route}.apbroute.json")
+
+    with tempfile.TemporaryDirectory(prefix="atlas-release-") as temp:
+        db = MapDatabase(state_file=Path(temp) / "user_progress.json")
+        rows = [poi for region in db.pois_by_area.values() for poi in region]
+        portraits = {p.icon_rel for p in rows if p.category == "boss"}
+        if (len(rows), len(portraits), sum(map(len, db.routes_by_area.values()))) != (POI_COUNT, 27, 7):
+            raise ValueError("点位、首领立绘或路线数量不符")
+        icons = {p.icon_rel for p in rows} | {g["icon"] for g in FILTER_GROUPS} | set(BOSS_PORTRAIT_ICONS.values())
+        icons.update(("game/mapnode_boss_sjbg.png", "game/mapnode_godboss_02.png", "game/mapnode_boss_02.png",
+                      "kibo-puzzle.png", "check.png"))
+        # Include the companion atlas' static icon vocabulary as well as dynamically resolved POI icons.
+        for icon in (ROOT / ICONS).rglob("*"):
+            if icon.suffix.lower() in {".png", ".svg"}:
+                icons.add(icon.relative_to(ROOT / ICONS).as_posix())
+        files.update(ICONS / icon for icon in icons)
+    for path in [*files, Path(README), Path("run_overlay.py")]:
+        check_public_name(path)
+        source = ROOT / path
+        if not source.resolve().is_relative_to(ROOT) or not source.is_file() or source.stat().st_size == 0:
+            raise ValueError(f"发布资源缺失或无效：{path}")
+    return sorted(files)
+
+
+def check_public_name(name):
+    name = str(name).casefold().replace("\\", "/")
+    if PRIVATE_DIRS.intersection(name.split("/")) or any(marker in name for marker in PRIVATE_MARKERS):
+        raise ValueError("发布目录或归档含有私密路径（已隐藏文件名）")
+
+
+def check_public_bytes(data):
+    data = data.lower()
+    if any(marker in data for marker in PRIVATE_BYTES):
+        raise ValueError("发布内容含有私密标记（已隐藏内容）")
+
+
+def verify_isolation(dest):
+    if dest.is_symlink() or dest.is_junction() or not dest.is_dir():
+        raise ValueError("发布路径无效")
+    for path in dest.rglob("*"):
+        check_public_name(path.relative_to(dest))
+        if path.is_symlink() or path.is_junction():
+            raise ValueError("发布目录含有外部链接")
+        if path.is_file():
+            check_public_bytes(path.read_bytes())
+            if path.suffix.lower() == ".zip":
+                with zipfile.ZipFile(path) as archive:
+                    for entry in archive.infolist():
+                        check_public_name(entry.filename)
+                        check_public_bytes(archive.read(entry))
+    # PyInstaller compresses both the entry script and the collected Python modules.
+    exe_path = dest / (APP_NAME + ".exe")
+    if exe_path.is_file():
+        try:
+            from PyInstaller.archive.readers import CArchiveReader
+        except ImportError:
+            return
+        archive = CArchiveReader(str(exe_path))
+        for name in archive.toc:
+            check_public_name(name)
+            if name.lower().endswith(".pyz"):
+                modules = archive.open_embedded_archive(name)
+                for module in modules.toc:
+                    check_public_name(module)
+                    check_public_bytes(modules.extract(module, raw=True) or b"")
+            else:
+                check_public_bytes(archive.extract(name))
+
+
+def validate_release(dest, files):
+    import pefile
+
+    exe = dest / (APP_NAME + ".exe")
+    verify_isolation(dest)
+    entries = list(dest.rglob("*"))
+    if len(files) != 123:
+        raise ValueError("离线资源应为 123 份")
+    for rel in files:
+        if (ROOT / rel).read_bytes() != (dest / "_internal" / rel).read_bytes():
+            raise ValueError(f"离线资源校验失败：{rel}")
+    if (ROOT / README).read_bytes() != (dest / README).read_bytes():
+        raise ValueError("发布说明与源码不一致")
+
+    # Compare the PE's actual RT_GROUP_ICON and RT_ICON payloads with the Lumi ICO.
+    ico = (ROOT / STATIC / "assets/lumi_icon.ico").read_bytes()
+    expected = {}
+    for n in range(struct.unpack_from("<H", ico, 4)[0]):
+        w, h, _, _, _, _, size, offset = struct.unpack_from("<BBBBHHII", ico, 6 + n*16)
+        expected[w or 256, h or 256] = ico[offset:offset+size]
+    manifest_ok = False
+    with pefile.PE(str(exe), fast_load=True) as pe:
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+        resources = {entry.id: entry.directory.entries for entry in pe.DIRECTORY_ENTRY_RESOURCE.entries}
+        def payload(entry):
+            data = entry.directory.entries[0].data.struct
+            return pe.get_data(data.OffsetToData, data.Size)
+        images = {entry.id: payload(entry) for entry in resources[3]}
+        group, = resources[14]
+        group = payload(group)
+        if 24 in resources:
+            manifest_ok = any(b"requireAdministrator" in payload(entry) for entry in resources[24])
+        actual = {}
+        for n in range(struct.unpack_from("<H", group, 4)[0]):
+            w, h, _, _, _, _, _, image_id = struct.unpack_from("<BBBBHHIH", group, 6+n*14)
+            actual[w or 256, h or 256] = images[image_id]
+    if not manifest_ok:
+        raise ValueError("可执行文件缺少 requireAdministrator 管理员清单，将导致管理员游戏内 F6 / F8 热键被 UIPI 拦截")
+    sizes = [16, 24, 32, 48, 64, 128, 256]
+    if actual != expected or set(actual) != {(n, n) for n in sizes}:
+        raise ValueError("可执行文件的露米图标与七档源图不符")
+    return dict(file_count=sum(p.is_file() for p in entries),
+                bytes=sum(p.stat().st_size for p in entries if p.is_file()),
+                assets_verified=len(files), embedded_lumi_icon_sizes=sizes, private_content_verified=True,
+                exe_sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=f"构建 {APP_NAME} {APP_VERSION}")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--replace", action="store_true", help="校验新包后替换旧的纯发布目录")
+    args = parser.parse_args()
+    files = manifest()
+    dest = ROOT / "dist" / APP_NAME
+    if args.check and dest.exists():
+        verify_isolation(dest)
+    print(json.dumps({"app": APP_NAME, "version": APP_VERSION, "resource_count": len(files),
+                      "release_isolation_verified": bool(args.check and dest.exists()),
+                      "areas": list(AREA_KEY_TO_ID.values()), "pois": POI_COUNT, "boss_portraits": 27,
+                      "routes": 7, "resources": [p.as_posix() for p in files]}, ensure_ascii=False))
+    if args.check:
+        return
+    if dest.exists() and not args.replace:
+        raise SystemExit(f"输出目录已存在，使用 --replace 可重新编译：{dest}")
+    dest.parent.mkdir(exist_ok=True)
+    if dest.exists():
+        if dest.resolve() != dest or {p.name for p in dest.iterdir()} != {APP_NAME+".exe", README, "_internal"}:
+            raise SystemExit("目标目录包含非发布内容，已保留原目录")
+        if any(p.is_symlink() or p.is_junction() or p.name.casefold() in PRIVATE_DIRS
+               for p in dest.rglob("*")):
+            raise SystemExit("目标目录包含运行数据或链接，已保留原目录")
+    work = dest.parent / f".atlas-build-{uuid.uuid4().hex[:8]}"
+    work.mkdir(parents=True, exist_ok=False)
+    try:
+        stage = work / "release" / APP_NAME
+        cmd = [sys.executable, "-m", "PyInstaller", "--onedir", "--windowed", "--uac-admin", "--name", APP_NAME,
+               "--workpath", str(work / "work"), "--specpath", str(work),
+               "--distpath", str(stage.parent), "--icon", str(ROOT / STATIC / "assets/lumi_icon.ico"),
+               "--collect-submodules", "uvicorn", "--exclude-module", "tests", "--exclude-module", "ops_cloudflare"]
+        for rel in files:
+            cmd += ["--add-data", f"{ROOT / rel};{rel.parent.as_posix()}"]
+        subprocess.run([*cmd, str(ROOT / "run_overlay.py")], cwd=ROOT, check=True,
+                       env={**os.environ, "PYINSTALLER_CONFIG_DIR": str(work / "cache")})
+        shutil.copy2(ROOT / README, stage / README)
+        result = validate_release(stage, files)
+        # Keep the previous directory intact until compilation and verification succeed.
+        previous = dest.parent / (work.name + "-previous")
+        if dest.exists():
+            dest.rename(previous)
+        try:
+            stage.rename(dest)
+        except OSError:
+            if previous.exists():
+                previous.rename(dest)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
+        print(json.dumps(result, ensure_ascii=False))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print(f"发布目录：{dest}")
+
+
+if __name__ == "__main__":
+    main()

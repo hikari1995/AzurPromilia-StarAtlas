@@ -1,0 +1,737 @@
+{
+  "area_id": 100000,
+  "scene_id": 100,
+  "name": "新芽山谷",
+  "art_scene": "unity_forestfield_art",
+  "width": 8192,
+  "height": 8192,
+  "reference_size": [
+    1536,
+    1536
+  ],
+  "is_home": false,
+  "tiled": true,
+  "tile_grid": [
+    8,
+    8,
+    1024
+  ],
+  "map_offset": [
+    11.0,
+    -44.0
+  ],
+  "map_rotation": 0.0,
+  "scene_size": [
+    2100.0,
+    2100.0
+  ],
+  "coordinate_origin": "top_left",
+  "teleports": [
+    {
+      "id": 1000001,
+      "name": "狼嚎平原·星脉节点",
+      "category": "transfer_node",
+      "mark_type": 2,
+      "mark_type_name": "星脉节点",
+      "worldmap_id": 200128,
+      "pos_id": 10050,
+      "pixel": [
+        3166.32,
+        6275.93
+      ],
+      "pixel_int": [
+        3166,
+        6276
+      ],
+      "world_pos": [
+        -227.322,
+        137.31,
+        -602.819
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_csd.png",
+      "spawn_world_pos": [
+        -220.018,
+        137.31,
+        -611.864
+      ],
+      "spawn_pixel": [
+        3194.81,
+        6311.21
+      ],
+      "spawn_pixel_int": [
+        3195,
+        6311
+      ]
+    },
+    {
+      "id": 1000002,
+      "name": "倚风林地·星脉节点",
+      "category": "transfer_node",
+      "mark_type": 2,
+      "mark_type_name": "星脉节点",
+      "worldmap_id": 200129,
+      "pos_id": 10051,
+      "pixel": [
+        5202.86,
+        5281.73
+      ],
+      "pixel_int": [
+        5203,
+        5282
+      ],
+      "world_pos": [
+        294.741,
+        144.767,
+        -347.958
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_csd.png",
+      "spawn_world_pos": [
+        293.54,
+        144.73,
+        -338.08
+      ],
+      "spawn_pixel": [
+        5198.18,
+        5243.19
+      ],
+      "spawn_pixel_int": [
+        5198,
+        5243
+      ]
+    },
+    {
+      "id": 1000003,
+      "name": "雾叶密林·星脉节点",
+      "category": "transfer_node",
+      "mark_type": 2,
+      "mark_type_name": "星脉节点",
+      "worldmap_id": 200130,
+      "pos_id": 10052,
+      "pixel": [
+        2508.16,
+        4147.14
+      ],
+      "pixel_int": [
+        2508,
+        4147
+      ],
+      "world_pos": [
+        -396.04,
+        166.21,
+        -57.11
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_csd.png",
+      "spawn_world_pos": [
+        -384.18,
+        164.72,
+        -60.42
+      ],
+      "spawn_pixel": [
+        2554.42,
+        4160.05
+      ],
+      "spawn_pixel_int": [
+        2554,
+        4160
+      ]
+    },
+    {
+      "id": 1000004,
+      "name": "缘岩山地·星脉节点",
+      "category": "transfer_node",
+      "mark_type": 2,
+      "mark_type_name": "星脉节点",
+      "worldmap_id": 200131,
+      "pos_id": 10053,
+      "pixel": [
+        5782.94,
+        4341.18
+      ],
+      "pixel_int": [
+        5783,
+        4341
+      ],
+      "world_pos": [
+        443.442,
+        105.171,
+        -106.851
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_csd.png",
+      "spawn_world_pos": [
+        437.53,
+        104.743,
+        -115.88
+      ],
+      "spawn_pixel": [
+        5759.87,
+        4376.4
+      ],
+      "spawn_pixel_int": [
+        5760,
+        4376
+      ]
+    },
+    {
+      "id": 1000005,
+      "name": "迹影崖谷·星脉节点",
+      "category": "transfer_node",
+      "mark_type": 2,
+      "mark_type_name": "星脉节点",
+      "worldmap_id": 200738,
+      "pos_id": 10054,
+      "pixel": [
+        3783.45,
+        2143.57
+      ],
+      "pixel_int": [
+        3783,
+        2144
+      ],
+      "world_pos": [
+        -69.121,
+        128.74,
+        456.501
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_csd.png",
+      "spawn_world_pos": [
+        -77.51,
+        129.33,
+        448.35
+      ],
+      "spawn_pixel": [
+        3750.73,
+        2175.37
+      ],
+      "spawn_pixel_int": [
+        3751,
+        2175
+      ]
+    },
+    {
+      "id": 1000011,
+      "name": "灰石遗迹·简易节点",
+      "category": "sub_transfer_node",
+      "mark_type": 44,
+      "mark_type_name": "简易节点",
+      "worldmap_id": 201037,
+      "pos_id": 1001453,
+      "pixel": [
+        2664.51,
+        5254.0
+      ],
+      "pixel_int": [
+        2665,
+        5254
+      ],
+      "world_pos": [
+        -355.96,
+        105.639,
+        -340.85
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_cjcsd.png",
+      "spawn_world_pos": [
+        -347.056,
+        106.668,
+        -343.329
+      ],
+      "spawn_pixel": [
+        2699.24,
+        5263.67
+      ],
+      "spawn_pixel_int": [
+        2699,
+        5264
+      ]
+    },
+    {
+      "id": 1000012,
+      "name": "残迹深涧·简易节点",
+      "category": "sub_transfer_node",
+      "mark_type": 44,
+      "mark_type_name": "简易节点",
+      "worldmap_id": 201074,
+      "pos_id": 1001454,
+      "pixel": [
+        3978.7,
+        6229.9
+      ],
+      "pixel_int": [
+        3979,
+        6230
+      ],
+      "world_pos": [
+        -19.07,
+        121.356,
+        -591.02
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_cjcsd.png",
+      "spawn_world_pos": [
+        -32.184,
+        119.661,
+        -584.164
+      ],
+      "spawn_pixel": [
+        3927.54,
+        6203.15
+      ],
+      "spawn_pixel_int": [
+        3928,
+        6203
+      ]
+    },
+    {
+      "id": 1000013,
+      "name": "沐风小径·简易节点",
+      "category": "sub_transfer_node",
+      "mark_type": 44,
+      "mark_type_name": "简易节点",
+      "worldmap_id": 201075,
+      "pos_id": 1001455,
+      "pixel": [
+        4455.55,
+        5230.02
+      ],
+      "pixel_int": [
+        4456,
+        5230
+      ],
+      "world_pos": [
+        103.171,
+        151.099,
+        -334.704
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_cjcsd.png",
+      "spawn_world_pos": [
+        91.075,
+        147.911,
+        -330.161
+      ],
+      "spawn_pixel": [
+        4408.37,
+        5212.3
+      ],
+      "spawn_pixel_int": [
+        4408,
+        5212
+      ]
+    },
+    {
+      "id": 1000014,
+      "name": "风障山坞·简易节点",
+      "category": "sub_transfer_node",
+      "mark_type": 44,
+      "mark_type_name": "简易节点",
+      "worldmap_id": 201076,
+      "pos_id": 1001456,
+      "pixel": [
+        5444.95,
+        3820.44
+      ],
+      "pixel_int": [
+        5445,
+        3820
+      ],
+      "world_pos": [
+        356.8,
+        178.657,
+        26.64
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_cjcsd.png",
+      "spawn_world_pos": [
+        354.03,
+        178.4024,
+        30.06
+      ],
+      "spawn_pixel": [
+        5434.14,
+        3807.1
+      ],
+      "spawn_pixel_int": [
+        5434,
+        3807
+      ]
+    },
+    {
+      "id": 1000015,
+      "name": "唤雷遗迹·简易节点",
+      "category": "sub_transfer_node",
+      "mark_type": 44,
+      "mark_type_name": "简易节点",
+      "worldmap_id": 201077,
+      "pos_id": 1001457,
+      "pixel": [
+        4532.71,
+        1915.21
+      ],
+      "pixel_int": [
+        4533,
+        1915
+      ],
+      "world_pos": [
+        122.95,
+        102.78,
+        515.04
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_cjcsd.png",
+      "spawn_world_pos": [
+        123.722,
+        102.825,
+        523.764
+      ],
+      "spawn_pixel": [
+        4535.72,
+        1881.18
+      ],
+      "spawn_pixel_int": [
+        4536,
+        1881
+      ]
+    },
+    {
+      "id": 1000016,
+      "name": "帝那图姆·简易节点",
+      "category": "sub_transfer_node",
+      "mark_type": 44,
+      "mark_type_name": "简易节点",
+      "worldmap_id": 201078,
+      "pos_id": 1001458,
+      "pixel": [
+        2455.18,
+        2437.47
+      ],
+      "pixel_int": [
+        2455,
+        2437
+      ],
+      "world_pos": [
+        -409.62,
+        104.773,
+        381.16
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_cjcsd.png",
+      "spawn_world_pos": [
+        -407.64,
+        104.935,
+        369.07
+      ],
+      "spawn_pixel": [
+        2462.91,
+        2484.63
+      ],
+      "spawn_pixel_int": [
+        2463,
+        2485
+      ]
+    },
+    {
+      "id": 1000017,
+      "name": "幽湾白陵·简易节点",
+      "category": "sub_transfer_node",
+      "mark_type": 44,
+      "mark_type_name": "简易节点",
+      "worldmap_id": 3600775,
+      "pos_id": 100005,
+      "pixel": [
+        3866.12,
+        1064.65
+      ],
+      "pixel_int": [
+        3866,
+        1065
+      ],
+      "world_pos": [
+        -47.93,
+        109.443,
+        733.08
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_cjcsd.png",
+      "spawn_world_pos": [
+        -50.0,
+        110.0,
+        740.0
+      ],
+      "spawn_pixel": [
+        3858.04,
+        1037.65
+      ],
+      "spawn_pixel_int": [
+        3858,
+        1038
+      ]
+    },
+    {
+      "id": 1000100,
+      "name": "夏露露村",
+      "category": "cross_map_transfer",
+      "mark_type": 2,
+      "mark_type_name": "星脉节点",
+      "worldmap_id": 201067,
+      "pos_id": 20005,
+      "pixel": [
+        3567.03,
+        7891.24
+      ],
+      "pixel_int": [
+        3567,
+        7891
+      ],
+      "world_pos": [
+        -124.6,
+        200.0,
+        -1016.9
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_csd.png",
+      "target_scene_id": 200,
+      "spawn_world_pos": [
+        -19.89,
+        22.16,
+        -56.4
+      ]
+    },
+    {
+      "id": 1000101,
+      "name": "弗利斯城邦",
+      "category": "cross_map_transfer",
+      "mark_type": 2,
+      "mark_type_name": "星脉节点",
+      "worldmap_id": 201035,
+      "pos_id": 10101,
+      "pixel": [
+        5183.0,
+        6591.83
+      ],
+      "pixel_int": [
+        5183,
+        6592
+      ],
+      "world_pos": [
+        289.65,
+        204.378,
+        -683.8
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_csd.png",
+      "target_scene_id": 101,
+      "spawn_world_pos": [
+        -250.181,
+        340.405,
+        1036.996
+      ]
+    },
+    {
+      "id": 100101,
+      "name": "日渡尘影·日渡塔遗迹",
+      "category": "abyss_tower",
+      "mark_type": 201,
+      "mark_type_name": "日度尘影·日渡塔遗迹",
+      "worldmap_id": 1500125,
+      "pos_id": 10040,
+      "pixel": [
+        6318.72,
+        3876.53
+      ],
+      "pixel_int": [
+        6319,
+        3877
+      ],
+      "world_pos": [
+        580.79,
+        111.26,
+        12.26
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_abbys_mapmark#abbys_mapmark#abbys_mapmark.png",
+      "spawn_world_pos": [
+        570.6675,
+        110.4798,
+        14.1666
+      ],
+      "spawn_pixel": [
+        6279.24,
+        3869.09
+      ],
+      "spawn_pixel_int": [
+        6279,
+        3869
+      ]
+    },
+    {
+      "id": 1001001,
+      "name": "巨刺凶鸟",
+      "category": "boss",
+      "mark_type": 11,
+      "mark_type_name": "强敌挑战",
+      "worldmap_id": 200509,
+      "pos_id": 1001450,
+      "pixel": [
+        4861.37,
+        3266.66
+      ],
+      "pixel_int": [
+        4861,
+        3267
+      ],
+      "world_pos": [
+        207.2,
+        275.31,
+        168.6
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_400064.png",
+      "spawn_world_pos": [
+        269.087,
+        255.315,
+        152.032
+      ],
+      "spawn_pixel": [
+        5102.79,
+        3331.29
+      ],
+      "spawn_pixel_int": [
+        5103,
+        3331
+      ]
+    },
+    {
+      "id": 1001002,
+      "name": "铁鬃霸主",
+      "category": "boss",
+      "mark_type": 11,
+      "mark_type_name": "强敌挑战",
+      "worldmap_id": 200507,
+      "pos_id": 1001447,
+      "pixel": [
+        3451.91,
+        5198.18
+      ],
+      "pixel_int": [
+        3452,
+        5198
+      ],
+      "world_pos": [
+        -154.11,
+        103.613,
+        -326.54
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_400062.png",
+      "spawn_world_pos": [
+        -161.681,
+        107.156,
+        -367.974
+      ],
+      "spawn_pixel": [
+        3422.38,
+        5359.81
+      ],
+      "spawn_pixel_int": [
+        3422,
+        5360
+      ]
+    },
+    {
+      "id": 1001003,
+      "name": "角斗蜥",
+      "category": "boss",
+      "mark_type": 11,
+      "mark_type_name": "强敌挑战",
+      "worldmap_id": 200585,
+      "pos_id": 1001448,
+      "pixel": [
+        4413.09,
+        5788.01
+      ],
+      "pixel_int": [
+        4413,
+        5788
+      ],
+      "world_pos": [
+        92.286,
+        133.338,
+        -477.743
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_400069.png",
+      "spawn_world_pos": [
+        68.752,
+        132.715,
+        -462.654
+      ],
+      "spawn_pixel": [
+        4321.29,
+        5729.15
+      ],
+      "spawn_pixel_int": [
+        4321,
+        5729
+      ]
+    },
+    {
+      "id": 1001004,
+      "name": "森彩灵蝶",
+      "category": "boss",
+      "mark_type": 11,
+      "mark_type_name": "强敌挑战",
+      "worldmap_id": 200508,
+      "pos_id": 1001449,
+      "pixel": [
+        2876.87,
+        3271.57
+      ],
+      "pixel_int": [
+        2877,
+        3272
+      ],
+      "world_pos": [
+        -301.52,
+        157.443,
+        167.34
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_400065.png",
+      "spawn_world_pos": [
+        -301.355,
+        165.403,
+        96.946
+      ],
+      "spawn_pixel": [
+        2877.52,
+        3546.18
+      ],
+      "spawn_pixel_int": [
+        2878,
+        3546
+      ]
+    },
+    {
+      "id": 1001005,
+      "name": "怯影之翼",
+      "category": "boss",
+      "mark_type": 11,
+      "mark_type_name": "强敌挑战",
+      "worldmap_id": 200965,
+      "pos_id": 1001451,
+      "pixel": [
+        1322.42,
+        3159.77
+      ],
+      "pixel_int": [
+        1322,
+        3160
+      ],
+      "world_pos": [
+        -700.0,
+        101.538,
+        196.0
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_400079.png",
+      "spawn_world_pos": [
+        -706.27,
+        101.5,
+        144.638
+      ],
+      "spawn_pixel": [
+        1297.96,
+        3360.13
+      ],
+      "spawn_pixel_int": [
+        1298,
+        3360
+      ]
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>蓝色星原领航台 · 星图</title>
+  <link rel="icon" type="image/png" href="/static/assets/lumi_icon.png" />
+  <link rel="stylesheet" href="/static/style.css?v=__ASSET_VER__" />
+</head>
+<body>
+  <main class="workspace">
+    <canvas id="mapCanvas" aria-label="蓝色星原互动星图画布"></canvas>
+
+    <aside class="control-rail" id="controlRail">
+      <header class="rail-header">
+        <h1 class="brand-title">蓝色星原领航台</h1>
+        <span class="live-badge idle" id="liveBadge">
+          <span class="status-dot"></span>
+          <span id="liveModeText">等待《蓝色星原》游戏窗口</span>
+        </span>
+      </header>
+
+      <div class="telemetry-line">
+        <span id="telemetryArea">新芽山谷</span>
+        <span id="telemetryCoord">Shift+点击图标秒标完成</span>
+      </div>
+
+      <nav class="area-tabs" id="areaTabs" aria-label="地图区域切换"></nav>
+
+      <div class="search-wrap">
+        <input
+          type="text"
+          id="searchInput"
+          class="search-input"
+          placeholder="搜索奇波、金质宝箱、木桩、包菜…"
+          autocomplete="off"
+        />
+        <button type="button" id="searchClear" class="search-clear" aria-label="清空搜索">×</button>
+      </div>
+
+      <div class="section-head">
+        <span>图层筛选</span>
+        <div>
+          <button type="button" class="text-btn" id="btnSelectCore">核心探索</button>
+          <span style="color: var(--ink-muted); margin: 0 3px;">/</span>
+          <button type="button" class="text-btn" id="btnClearAll">全关</button>
+        </div>
+      </div>
+
+      <div class="filter-grid" id="filterGrid"></div>
+
+      <div class="toggle-list">
+        <label class="switch-row"><span>点位投影总开关</span><input type="checkbox" id="overlay_enabled" /></label>
+        <label class="switch-row"><span>大地图点位实时投影</span><input type="checkbox" id="overlay_bigmap_enabled" /></label>
+        <label class="switch-row"><span>小地图 GPS 实时领航</span><input type="checkbox" id="overlay_minimap_gps_enabled" /></label>
+        <label class="switch-row">
+          <span>显示内置扫图路线（含箭头）</span>
+          <input type="checkbox" id="chkRoutes" />
+        </label>
+        <label class="switch-row">
+          <span>隐藏已完成点位</span>
+          <input type="checkbox" id="chkHideDone" />
+        </label>
+        <label class="switch-row">
+          <span>自动核销解谜与挑战（无反应 + ✓ 对勾识别）</span>
+          <input type="checkbox" id="chkAutoPuzzle" checked />
+        </label>
+        <label class="switch-row">
+          <span>脚下停步自动核销已空宝箱与乌咪（≤7.5m）</span>
+          <input type="checkbox" id="chkAutoChestWumi" checked />
+        </label>
+        <label class="switch-row">
+          <span>路过小地图无反应 → 自动核销星律</span>
+          <input type="checkbox" id="chkAutoAstra" />
+        </label>
+      </div>
+
+      <section class="gps-box" id="gpsPanel" aria-label="小地图 GPS 领航路线">
+        <div class="section-head">
+          <span>小地图 GPS 领航</span>
+          <span id="gpsStatusText" class="gps-status-meta">未设路线</span>
+        </div>
+        <div class="gps-route-row">
+          <select id="gpsRouteSelect" class="gps-preset-select" aria-label="切换独立 GPS 路线">
+            <option value="">路线 1（空）</option>
+          </select>
+          <button type="button" class="gps-mini-btn" id="btnGpsNew" title="归档当前路线并开启一条全新的独立路线">＋新线</button>
+        </div>
+        <div class="gps-btn-row">
+          <button type="button" class="gps-mini-btn primary" id="btnGpsDrawSide">画线</button>
+          <button type="button" class="gps-mini-btn" id="btnGpsRestart" disabled title="回到 #1 起点重新激活本条路线">重跑</button>
+          <button type="button" class="gps-mini-btn" id="btnGpsUndo" disabled>退一步</button>
+          <button type="button" class="gps-mini-btn" id="btnGpsClear" disabled>删本线</button>
+        </div>
+        <select id="gpsPresetSelect" class="gps-preset-select" aria-label="从内置扫图路线载入 GPS">
+          <option value="">载入内置扫图路线为独立 GPS…</option>
+        </select>
+        <div id="gpsPresetSegments" hidden>
+          <div class="segment-heading">
+            <span id="gpsSegmentHint"></span>
+            <button type="button" class="segment-close" id="btnCloseSegments" aria-label="收起分段预览">×</button>
+          </div>
+          <div class="segment-grid" id="gpsSegmentGrid" role="group" aria-labelledby="gpsSegmentHint"></div>
+        </div>
+        <div class="gps-wp-list" id="gpsWaypointList">
+          <div class="feed-empty">游戏内按 F6 或点上方「画线」，跑完点「重跑」或「＋新线」独立开线</div>
+        </div>
+      </section>
+
+      <section class="auto-box" aria-label="小地图自动核销记录">
+        <div class="section-head">
+          <span>小地图自动核销流水</span>
+          <span id="autoCountText" style="font-size: 12px; color: var(--accent-mint);">0 项</span>
+        </div>
+        <button type="button" class="undo-btn" id="btnUndoAuto" disabled>撤销最近一次自动核销</button>
+        <div class="auto-feed" id="autoFeed">
+          <div class="feed-empty">跑图路过已做奇波解谜（12~28m 无提醒）将自动划掉</div>
+        </div>
+      </section>
+    </aside>
+
+    <div class="top-bar">
+      <button type="button" class="pill-btn gps-pill" id="btnGpsDrawTop">GPS 画线领航</button>
+      <button type="button" class="pill-btn active" id="btnModeAtlas">高清星图全览</button>
+      <button type="button" class="pill-btn" id="btnModeOverlay">桌面投影预览</button>
+      <button type="button" class="pill-btn" id="btnFocusPlayer">定位角色</button>
+      <button type="button" class="pill-btn" id="btnFitMap">复位全图</button>
+      <button type="button" class="pill-btn" id="btnGuideHelp" title="画线与领航用法引导" aria-label="画线与领航用法引导" aria-controls="gpsGuideBanner" aria-expanded="false">?</button>
+    </div>
+    <div class="map-notices">
+      <div class="map-notice" id="gpsGuideBanner" hidden>
+        <span><strong>网页画线更清晰：</strong>1. 左侧筛选点位或单选预设分段 → 2. 点「画线」左键连点（右键撤回）→ 3. 切回游戏，小地图实时领航</span>
+        <button type="button" id="btnDismissGuide">知道了</button>
+      </div>
+      <div class="map-notice draw-status" id="gpsDrawStatus" hidden>
+        <span><strong>画线中：</strong>左键地图或图标加站 · 右键撤回上一点 · 画完直接切回游戏看小地图领航</span>
+        <button type="button" id="btnFinishDraw">完成画线</button>
+      </div>
+    </div>
+
+    <div class="poi-card" id="poiCard" role="dialog" aria-label="点位详情">
+      <div class="poi-card-head">
+        <img id="cardIcon" src="" alt="点位图标" />
+        <div>
+          <div class="poi-card-title" id="cardTitle">点位名称</div>
+          <div class="poi-card-meta" id="cardCategory">分类</div>
+        </div>
+      </div>
+      <div class="poi-card-sub" id="cardSubtitle"></div>
+      <div class="poi-card-meta" id="cardCoords"></div>
+      <div class="poi-card-actions">
+        <button type="button" class="action-primary" id="cardToggleBtn">标为已完成</button>
+        <button type="button" class="action-secondary" id="cardAddGpsBtn">+ 加入GPS</button>
+      </div>
+    </div>
+
+    <div class="toast-stack" id="toastStack"></div>
+  </main>
+
+  <script src="/static/app.js?v=__ASSET_VER__"></script>
+</body>
+</html>

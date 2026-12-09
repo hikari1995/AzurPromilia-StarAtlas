@@ -1,0 +1,175 @@
+{
+  "area_id": 701001,
+  "scene_id": 701,
+  "name": "家园",
+  "art_scene": "unity_home_art",
+  "width": 8192,
+  "height": 8192,
+  "reference_size": [
+    1536,
+    1536
+  ],
+  "is_home": true,
+  "tiled": true,
+  "tile_grid": [
+    8,
+    8,
+    1024
+  ],
+  "map_offset": [
+    0.0,
+    0.0
+  ],
+  "map_rotation": 90.0,
+  "scene_size": [
+    700.0,
+    700.0
+  ],
+  "coordinate_origin": "top_left",
+  "teleports": [
+    {
+      "id": 70103,
+      "name": "牧场",
+      "category": "home_roadsign",
+      "mark_type": 100,
+      "mark_type_name": "家园路牌传送",
+      "worldmap_id": 200003,
+      "pos_id": 70103,
+      "pixel": [
+        3463.29,
+        3864.11
+      ],
+      "pixel_int": [
+        3463,
+        3864
+      ],
+      "world_pos": [
+        -19.815,
+        100.175,
+        -54.065
+      ],
+      "spawn_pixel": [
+        3471.83,
+        3913.42
+      ],
+      "spawn_pixel_int": [
+        3472,
+        3913
+      ],
+      "spawn_world_pos": [
+        -15.601,
+        100.3,
+        -53.335
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_homejump.png"
+    },
+    {
+      "id": 70104,
+      "name": "主宅",
+      "category": "home_roadsign",
+      "mark_type": 100,
+      "mark_type_name": "家园路牌传送",
+      "worldmap_id": 200004,
+      "pos_id": 70104,
+      "pixel": [
+        4141.14,
+        3269.09
+      ],
+      "pixel_int": [
+        4141,
+        3269
+      ],
+      "world_pos": [
+        -70.659,
+        100.172,
+        3.857
+      ],
+      "spawn_pixel": [
+        4097.92,
+        3324.56
+      ],
+      "spawn_pixel_int": [
+        4098,
+        3325
+      ],
+      "spawn_world_pos": [
+        -65.919,
+        100.2,
+        0.164
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_homejump.png"
+    },
+    {
+      "id": 70105,
+      "name": "景观区",
+      "category": "home_roadsign",
+      "mark_type": 100,
+      "mark_type_name": "家园路牌传送",
+      "worldmap_id": 200005,
+      "pos_id": 70105,
+      "pixel": [
+        4039.88,
+        5057.97
+      ],
+      "pixel_int": [
+        4040,
+        5058
+      ],
+      "world_pos": [
+        82.2,
+        99.74,
+        -4.795
+      ],
+      "spawn_pixel": [
+        4095.65,
+        4988.58
+      ],
+      "spawn_pixel_int": [
+        4096,
+        4989
+      ],
+      "spawn_world_pos": [
+        76.27,
+        100.09,
+        -0.03
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_homejump.png"
+    },
+    {
+      "id": 70106,
+      "name": "中央广场",
+      "category": "home_roadsign",
+      "mark_type": 100,
+      "mark_type_name": "家园路牌传送",
+      "worldmap_id": 200002,
+      "pos_id": 70106,
+      "pixel": [
+        4252.7,
+        4049.19
+      ],
+      "pixel_int": [
+        4253,
+        4049
+      ],
+      "world_pos": [
+        -4.0,
+        99.94,
+        13.39
+      ],
+      "spawn_pixel": [
+        4286.64,
+        4098.26
+      ],
+      "spawn_pixel_int": [
+        4287,
+        4098
+      ],
+      "spawn_world_pos": [
+        0.193,
+        100.276,
+        16.29
+      ],
+      "icon": "UI/Icon/MapNode/tex_icon_mapnode_homejump.png"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.log
+*.zip
+dist/
+build/
+state/
+logs/
+ops_cloudflare/
+design_reference/
+.zig_cache/
+.pytest_cache/
+.env
+*.spec
+raw_apbm/data/
+raw_apbm/config.json
