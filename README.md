@@ -60,7 +60,7 @@
 ### 方式一：下载绿色免安装版（推荐普通玩家）
 1. 下载绿色免安装压缩包 `AzurPromilia-StarAtlas-v1.0.1-win64.zip` 并完整解压到普通文件夹：
    - **GitHub Releases 下载**：前往本仓库右侧 **[Releases](../../releases)** 页面下载；
-   - **百度网盘备用分流（国内直连）**：[点击下载](https://pan.baidu.com/s/1TSFuTHuVSz-GMEjxq4MLzg?pwd=3i2q)（提取码：`3i2q`）；
+   - **百度网盘备用分流（国内直连）**：[点击下载](https://pan.baidu.com/s/1L6hWUOhp1M83xDxY5dSfOg?pwd=2e7g)（提取码：`2e7g`）；
 2. 双击 **`蓝色星原领航台.exe`**（首次启动会请求管理员权限以对齐游戏窗口热键，点「是」即可；若 Windows SmartScreen 提示未知发布者，点击「更多信息 -> 仍要运行」）；
 3. 游戏内推荐使用 **16:9 无边框窗口或全屏窗口**。
 
