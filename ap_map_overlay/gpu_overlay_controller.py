@@ -15,7 +15,6 @@ import ctypes
 from ctypes import wintypes
 import logging
 import math
-import os
 from pathlib import Path
 import sys
 import threading
@@ -574,12 +573,16 @@ class D3D11FrameLockedOverlay:
         gps: GpsNavigator | None = None,
         *,
         allow_capture: bool = False,
+        debug_record_exclusion: bool = False,
+        debug_gpu_full_frame: bool = False,
     ) -> None:
         self.db = db
         self.engine = engine
         self.gps = gps if gps is not None else engine.gps
         self.web_port = web_port
         self.allow_capture = bool(allow_capture)
+        self.debug_record_exclusion = bool(debug_record_exclusion)
+        self.debug_gpu_full_frame = bool(debug_gpu_full_frame)
         self.interactive = False
         self.gps_draw_mode = False
         self._want_interactive: bool | None = None
@@ -833,7 +836,7 @@ class D3D11FrameLockedOverlay:
         # Lock WDA_EXCLUDEFROMCAPTURE ONCE before ShowWindow & before OutputDuplication starts:
         # NEVER toggle SetWindowDisplayAffinity at runtime (eliminates DXGI_ERROR_ACCESS_LOST ping-pong & DWM flash 100%!)
         self._u32.SetLayeredWindowAttributes(wintypes.HWND(hwnd), 0, 255, LWA_ALPHA)
-        exclude_overlay = not self.allow_capture or os.environ.get("AP_DEBUG_RECORD_EXCLUSION") == "1"
+        exclude_overlay = not self.allow_capture or self.debug_record_exclusion
         if exclude_overlay:
             ok_wda = bool(self._u32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE))
         else:
@@ -1927,7 +1930,9 @@ class D3D11FrameLockedOverlay:
         self._ready_evt.set()
 
         is_win11_or_newer = sys.getwindowsversion().build >= 22000
-        debug_full_frame = os.environ.get("AP_DEBUG_GPU_FULL_FRAME") == "1"
+        debug_full_frame = self.debug_gpu_full_frame
+        log.info("投影诊断参数 record_demo=%s record_exclusion=%s gpu_full_frame=%s adapter=%s",
+                 self.allow_capture, self.debug_record_exclusion, debug_full_frame, self.gpu_adapter_name)
         next_frame_log = 0.0
         last_state_ver = -1
         last_gps_ver = -1
@@ -2098,7 +2103,12 @@ class D3D11FrameLockedOverlay:
                             self._apply_win32_passthrough(True, return_focus_hwnd=target_hwnd)
                         last_mode = snap.mode
                         inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]))
-                        gpu.present_frame(blit_locked_frame=False, instances=inst)
+                        present_hr = gpu.present_frame(blit_locked_frame=False, instances=inst)
+                        if t_loop0 >= next_frame_log:
+                            next_frame_log = t_loop0 + 3.0
+                            log.info("投影诊断 backend=%s mode=%s player=%s instances=%d visible=%s hwnd=%s present=0x%08X",
+                                     "record_demo_obs", snap.mode, snap.player_known, len(inst) if inst is not None else 0,
+                                     win32gui.IsWindowVisible(self._hwnd), self._hwnd, present_hr & 0xFFFFFFFF)
                         now_end = time.perf_counter()
                         dt_loop = max(1e-4, now_end - prev_loop_mono)
                         prev_loop_mono = now_end
@@ -2213,14 +2223,17 @@ class D3D11FrameLockedOverlay:
                     inst = self.build_gpu_instances(
                         baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]), use_atw=False
                     )
-                    gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
-                    if debug_full_frame and t_loop0 >= next_frame_log:
+                    present_hr = gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
+                    if t_loop0 >= next_frame_log:
                         next_frame_log = t_loop0 + 3.0
-                        sampled = frame[::24, ::24, :3]
-                        log.info("GPU完整帧诊断 backend=%s size=%s mean=%.1f std=%.1f mode=%s player=%s map=%s instances=%d visible=%s",
-                                 cap_tag, frame.shape, float(sampled.mean()), float(sampled.std()),
-                                 snap.mode, snap.player_known, snap.big_map_view is not None,
-                                 len(inst) if inst is not None else 0, self._visible)
+                        log.info("投影诊断 backend=%s full_frame=%s mode=%s player=%s map=%s instances=%d visible=%s hwnd=%s locked_blit=%s present=0x%08X",
+                                 cap_tag, debug_full_frame, snap.mode, snap.player_known, snap.big_map_view is not None,
+                                 len(inst) if inst is not None else 0, win32gui.IsWindowVisible(self._hwnd),
+                                 self._hwnd, lock_blit, present_hr & 0xFFFFFFFF)
+                        if debug_full_frame:
+                            sampled = frame[::24, ::24, :3]
+                            log.info("GPU完整帧诊断 size=%s mean=%.1f std=%.1f",
+                                     frame.shape, float(sampled.mean()), float(sampled.std()))
                     now_end = time.perf_counter()
                     self.gpu_present_ms = round((now_end - t_p0) * 1000.0, 2)
                     last_anim_present_mono = now_end

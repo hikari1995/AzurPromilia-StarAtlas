@@ -1872,13 +1872,13 @@ class D3D11GpuEngine:
             null_srv = ctypes.c_void_p(0)
             self._PSSetSRV(self.ctx, 1, 1, ctypes.byref(null_srv))
 
-    def present_frame(self, blit_locked_frame: bool, instances: np.ndarray | None) -> None:
+    def present_frame(self, blit_locked_frame: bool, instances: np.ndarray | None) -> int:
         if not self.swapchain.value or not self.rtv_backbuf.value:
-            return
+            return -2147467259  # E_FAIL
         w, h = self._sc_size
         self._render_into_rtv(self.rtv_backbuf, w, h, blit_locked_frame, instances)
         Present = _vfn(self.swapchain, 8, ctypes.c_long, wintypes.UINT, wintypes.UINT)
-        Present(self.swapchain, 0, 0)
+        return int(Present(self.swapchain, 0, 0))
 
     def render_offscreen_bgra(self, width: int, height: int, blit_locked_frame: bool, instances: np.ndarray | None) -> np.ndarray:
         """Render full D3D11 GPU pipeline into an offscreen VRAM target and read back BGRA8 array for visual QA."""

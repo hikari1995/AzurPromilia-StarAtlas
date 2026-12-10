@@ -121,6 +121,8 @@ def main(argv=None):
     parser.add_argument("--no-vision-loop", action="store_true", help="仅使用离线地图")
     parser.add_argument("--open-browser", action="store_true", help="同时打开独立星图")
     parser.add_argument("--record-demo", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--debug-record-exclusion", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--debug-gpu-full-frame", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not args.no_gui:
         elevation_result = ensure_admin(argv)
@@ -196,7 +198,9 @@ def main(argv=None):
         if qt and not args.no_vision_loop:
             from ap_map_overlay.gpu_overlay_controller import D3D11FrameLockedOverlay
             overlay = D3D11FrameLockedOverlay(
-                db, engine, web_port=args.port, gps=gps, allow_capture=args.record_demo
+                db, engine, web_port=args.port, gps=gps, allow_capture=args.record_demo,
+                debug_record_exclusion=args.debug_record_exclusion,
+                debug_gpu_full_frame=args.debug_gpu_full_frame
             )
             if overlay.start():
                 ctrl.update(get_interactive=lambda: overlay.interactive, get_gps_draw=lambda: overlay.gps_draw_mode,
