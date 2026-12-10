@@ -8,6 +8,7 @@ from functools import partial
 import logging
 import os
 import socket
+import subprocess
 import sys
 import threading
 import webbrowser
@@ -15,6 +16,42 @@ import webbrowser
 from ap_map_overlay import diagnostics
 from ap_map_overlay.app_meta import APP_NAME, state_dir
 from ap_map_overlay.update_checker import schedule_headless_check
+
+
+def ensure_admin(argv=None):
+    """Return None when elevated, otherwise the exit code of this launcher."""
+    shell = ctypes.windll.shell32
+    if shell.IsUserAnAdmin():
+        return None
+
+    if getattr(sys, "frozen", False):
+        arguments = list(sys.argv[1:] if argv is None else argv)
+    elif argv is None and getattr(sys, "orig_argv", None):
+        arguments = list(sys.orig_argv[1:])
+    else:
+        arguments = [os.path.abspath(__file__), *(sys.argv[1:] if argv is None else argv)]
+
+    elevate = shell.ShellExecuteW
+    elevate.argtypes = [
+        wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int,
+    ]
+    elevate.restype = wintypes.HINSTANCE
+    try:
+        result = int(elevate(
+            None, "runas", sys.executable,
+            subprocess.list2cmdline(arguments), os.getcwd(), 1,
+        ) or 0)
+        if result > 32:
+            return 0
+        message = f"管理员权限请求未完成（错误码 {result}），请重新启动并确认 UAC 提示。"
+    except OSError as error:
+        message = f"管理员权限请求失败：{error}"
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
+    else:
+        ctypes.windll.user32.MessageBoxW(None, message, APP_NAME, 0x30)
+    return 1
 
 
 def bind_local(port):
@@ -85,6 +122,10 @@ def main(argv=None):
     parser.add_argument("--open-browser", action="store_true", help="同时打开独立星图")
     parser.add_argument("--record-demo", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if not args.no_gui:
+        elevation_result = ensure_admin(argv)
+        if elevation_result is not None:
+            return elevation_result
     session = diagnostics.initialize(debug=args.debug, gui=not args.no_gui)
     log = logging.getLogger("ap_map_overlay.startup")
     explicit_port = args.port is not None
