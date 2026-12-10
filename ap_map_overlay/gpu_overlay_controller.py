@@ -6,7 +6,7 @@ Runs a dedicated high-priority Win32 + D3D11 + DXGI OutputDuplication thread (ze
 - Grabs the game's 165Hz GPU texture directly in VRAM (`WDA_EXCLUDEFROMCAPTURE` prevents self-capture),
   executes 0.5ms HLSL 1/4 anti-aliased downsample, solves the exact 3-DOF pose of THAT frame, and atomically
   presents `LockedMapTexture + SDF Routes + Instanced Markers` in the SAME D3D11 Flip-Model SwapChain frame!
-- Drops to `(0, 0, 0, 0)` pure transparency in <4ms the instant Big Map closes or user Alt+Tabs away.
+- Keeps window capture independent of focus and aligns the overlay Z-order with the game when inactive.
 """
 
 from __future__ import annotations
@@ -1859,6 +1859,27 @@ class D3D11FrameLockedOverlay:
         except Exception:
             return None
 
+    def _place_background_overlay(self, target_hwnd: int) -> bool:
+        """Keep the overlay immediately above the game, below unrelated higher windows."""
+        flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE
+        try:
+            target_topmost = bool(win32gui.GetWindowLong(target_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            overlay_topmost = bool(win32gui.GetWindowLong(self._hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            if target_topmost != overlay_topmost:
+                band = win32con.HWND_TOPMOST if target_topmost else win32con.HWND_NOTOPMOST
+                win32gui.SetWindowPos(self._hwnd, band, 0, 0, 0, 0, flags)
+            above = win32gui.GetWindow(target_hwnd, win32con.GW_HWNDPREV)
+            if above == self._hwnd:
+                return True
+            if not above:
+                above = win32con.HWND_TOPMOST if target_topmost else win32con.HWND_TOP
+            elif not target_topmost and win32gui.GetWindowLong(above, GWL_EXSTYLE) & WS_EX_TOPMOST:
+                above = win32con.HWND_TOP
+            win32gui.SetWindowPos(self._hwnd, above, 0, 0, 0, 0, flags)
+            return win32gui.GetWindow(target_hwnd, win32con.GW_HWNDPREV) == self._hwnd
+        except Exception:
+            return False
+
     def _gpu_thread_main(self) -> None:
         gpu: D3D11GpuEngine | None = None
         try:
@@ -1909,6 +1930,7 @@ class D3D11FrameLockedOverlay:
         last_overworld_probe_ts = 0.0
         last_anim_present_mono = 0.0
         was_locked_blit = False
+        was_foreground = None
         dupl_ever_ok = bool(gpu.dupl_available)
         dupl_unavail_streak = 0
         capture_status = None
@@ -1978,9 +2000,8 @@ class D3D11FrameLockedOverlay:
                     if want_pass and found:
                         vp_info = self._extract_target_viewport_rect(found[0])
 
-                # Safety Rule: If the game is closed, minimized, OR user Alt+Tabbed to another app ->
-                # IMMEDIATELY clear D3D11 swapchain to transparent and hide window in <4ms!
-                if found is None or vp_info is None or not vp_info[1]:
+                # Only an invalid, hidden or minimized game suspends capture.
+                if found is None or vp_info is None:
                     if prev_any_input or self.interactive or self.gps_draw_mode:
                         self.interactive = False
                         self.gps_draw_mode = False
@@ -1995,6 +2016,7 @@ class D3D11FrameLockedOverlay:
                         session.binding(0, None)
                     self.engine.set_capture_idle()
                     last_mode = "idle"
+                    was_foreground = None
                     time.sleep(0.035)
                     prev_loop_mono = time.perf_counter()
                     continue
@@ -2002,30 +2024,52 @@ class D3D11FrameLockedOverlay:
                 target_hwnd, target_title = found
                 if session:
                     session.binding(target_hwnd, self.engine.capture.client_rect)
-                vp_rect, _, _ = vp_info
+                vp_rect, is_fg, _ = vp_info
                 vx, vy, vw, vh = vp_rect
 
-                # Keep DirectComposition window aligned 1:1 with the game's 16:9 game viewport
+                if not is_fg and (prev_any_input or self.interactive or self.gps_draw_mode):
+                    self.interactive = False
+                    self.gps_draw_mode = False
+                    self._hovered_poi = None
+                    self._apply_win32_passthrough(True, return_focus_hwnd=0)
+                    self._ui_dirty = True
+
+                if was_foreground != is_fg:
+                    gpu.present_frame(False, None)
+                    was_locked_blit = False
+                    self._ui_dirty = True
+                    if is_fg:
+                        self._u32.SetWindowPos(
+                            wintypes.HWND(self._hwnd), HWND_TOPMOST, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                        )
+                    was_foreground = is_fg
+
+                # Keep the overlay aligned to the game client without raising it over other apps.
                 if vp_rect != self._cur_rect:
                     self._cur_rect = vp_rect
                     self._u32.SetWindowPos(
-                        wintypes.HWND(self._hwnd), HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE
+                        wintypes.HWND(self._hwnd), None, vx, vy, vw, vh,
+                        SWP_NOACTIVATE | win32con.SWP_NOZORDER
                     )
                     gpu.resize_swapchain(vw, vh)
                     self._ui_dirty = True
 
-                if not self._visible:
+                can_show = is_fg or self._place_background_overlay(target_hwnd)
+                if can_show and not self._visible:
                     self._u32.ShowWindow(wintypes.HWND(self._hwnd), SW_SHOWNOACTIVATE)
-                    self._apply_win32_passthrough(
-                        not (self.interactive or self.gps_draw_mode), return_focus_hwnd=target_hwnd
-                    )
+                    if is_fg:
+                        self._apply_win32_passthrough(
+                            not (self.interactive or self.gps_draw_mode), return_focus_hwnd=target_hwnd
+                        )
                     self._visible = True
                     self._ui_dirty = True
+                if not is_fg and self._visible and (not can_show or not self._place_background_overlay(target_hwnd)):
+                    self._u32.ShowWindow(wintypes.HWND(self._hwnd), SW_HIDE)
+                    self._visible = False
 
-                # Rock-Solid Single-Backend 165Hz VSync Capture (0 Yellow Border, 0 WDA Toggling, 0 PrintWindow/BitBlt Ping-Pong!):
-                # - Win10 (Build < 22000): NEVER touch WGC (100% zero yellow border); lock directly onto `IDXGIOutputDuplication`
-                #   with hardware 8ms VSync event wait and permanent `WDA_EXCLUDEFROMCAPTURE`.
-                # - Win11+ (Build >= 22000): borderless WGC if supported, else `IDXGIOutputDuplication`.
+                # Foreground: preserve the existing fast WGC/DXGI path.
+                # Background: capture the game HWND only; desktop duplication can include occluding apps.
                 t_cap0 = time.perf_counter()
                 acq = "unavailable"
                 cap_tag = "none"
@@ -2033,7 +2077,7 @@ class D3D11FrameLockedOverlay:
                 if self.allow_capture:
                     # OBS / Screen-Recorder Demo Mode: overlay is visible to OBS (WDA_NONE), while vision reads
                     # strictly from target game HWND via PrintWindow so our overlay never feeds back into detection.
-                    cap_fb = self.engine.capture.capture_viewport()
+                    cap_fb = self.engine.capture.capture_viewport(window_only=not is_fg)
                     if cap_fb is not None:
                         vp_frame, srect, thwnd, ttitle, cxy, cmono, cms, _ = cap_fb
                         snap = self.engine.process_frame(
@@ -2056,15 +2100,15 @@ class D3D11FrameLockedOverlay:
                     time.sleep(0.004)
                     continue
 
-                if is_win11_or_newer:
+                if is_win11_or_newer or not is_fg:
                     acq_w = gpu.wgc.acquire_window_viewport(target_hwnd, vp_rect)
-                    if gpu.wgc.borderless and acq_w in ("new_frame", "timeout"):
+                    if (gpu.wgc.borderless or not is_fg) and acq_w in ("new_frame", "timeout"):
                         acq = acq_w
-                        cap_tag = "wgc_vram_borderless"
+                        cap_tag = "wgc_vram_borderless" if gpu.wgc.borderless else "wgc_window"
                     else:
                         gpu.wgc.stop_session()
 
-                if acq == "unavailable":
+                if acq == "unavailable" and is_fg:
                     acq_d = gpu.acquire_duplication_viewport(vp_rect, timeout_ms=8)
                     if acq_d in ("new_frame", "timeout"):
                         acq = acq_d
@@ -2075,7 +2119,13 @@ class D3D11FrameLockedOverlay:
                         dupl_unavail_streak += 1
 
                 self.wgc_info = {
-                    "mode": cap_tag if acq != "unavailable" else ("dxgi_recovering" if dupl_ever_ok else "fallback_compat"),
+                    "mode": cap_tag if acq != "unavailable" else (
+                        "background_printwindow" if not is_fg else
+                        ("dxgi_recovering" if dupl_ever_ok else "fallback_compat")
+                    ),
+                    "foreground": is_fg,
+                    "target_hwnd": target_hwnd,
+                    "overlay_visible": self._visible,
                     "win11": is_win11_or_newer,
                     "wda_excluded": self._wda_excluded,
                     "wda_runtime_switches": self._wda_runtime_switches,
@@ -2141,7 +2191,7 @@ class D3D11FrameLockedOverlay:
                     # Always present every new captured GPU frame (even during 120ms hold window) so terrain NEVER freezes!
                     self._ui_dirty = False
                     t_p0 = time.perf_counter()
-                    lock_blit = (self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None)
+                    lock_blit = (is_fg and self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None)
                     inst = self.build_gpu_instances(
                         baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]), use_atw=False
                     )
@@ -2186,13 +2236,30 @@ class D3D11FrameLockedOverlay:
                         last_state_ver = self.db.state_version
                         last_gps_ver = cur_gps_ver
                         self._ui_dirty = False
-                        lock_blit = (self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None and was_locked_blit)
+                        lock_blit = (is_fg and self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None and was_locked_blit)
                         inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]))
                         gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
                         last_anim_present_mono = time.perf_counter()
-                    elif cap_tag == "wgc_vram_borderless":
+                    elif cap_tag.startswith("wgc_"):
                         # Only non-blocking Win11 WGC TryGetNextFrame needs a 1.5ms micro-yield; DXGI already waited 8ms in kernel!
                         time.sleep(0.0015)
+
+                elif not is_fg:
+                    # WGC is unavailable: use the target window's own PrintWindow surface.
+                    fallback_frames += 1
+                    cap_fb = self.engine.capture.capture_viewport(window_only=True)
+                    if cap_fb is not None:
+                        vp_frame, srect, thwnd, ttitle, cxy, cmono, cms, method = cap_fb
+                        snap = self.engine.process_frame(
+                            vp_frame, screen_rect=srect, hwnd=thwnd, title=ttitle,
+                            cursor_xy=cxy, capture_mono=cmono, capture_ms=cms, capture_method=method
+                        )
+                        last_mode = snap.mode
+                        inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]), use_atw=False)
+                        gpu.present_frame(False, inst)
+                    else:
+                        gpu.present_frame(False, None)
+                    time.sleep(0.035)
 
                 elif dupl_ever_ok:
                     # Transient desktop transition (e.g. UAC / mode switch) on a confirmed DXGI Duplication desktop:
@@ -2221,7 +2288,7 @@ class D3D11FrameLockedOverlay:
                             self._hovered_poi = None
                             self._apply_win32_passthrough(True, return_focus_hwnd=target_hwnd)
                         last_mode = snap.mode
-                        lock_blit = (self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None)
+                        lock_blit = (is_fg and self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None)
                         inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]))
                         gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
                         was_locked_blit = lock_blit

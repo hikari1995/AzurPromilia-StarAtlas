@@ -676,7 +676,7 @@ class DesktopGameWindowCapture:
             self._u32.ReleaseDC(None, screen_dc)
 
     def capture_viewport(
-        self,
+        self, *, window_only: bool = False,
     ) -> tuple[np.ndarray, tuple[int, int, int, int], int, str, tuple[int, int], float, float, str] | None:
         """Return (viewport_bgra_or_bgr, screen_rect, hwnd, title, cursor_xy, cap_mono, cap_ms, method) or None."""
         t_start = time.perf_counter()
@@ -703,7 +703,7 @@ class DesktopGameWindowCapture:
             fg_title = (win32gui.GetWindowText(fg) or "") if fg else ""
             is_foreground = (fg == hwnd) or (fg_title == OVERLAY_TITLE)
 
-            if is_foreground:
+            if is_foreground and not window_only:
                 client_frame = self._grab_via_screen_bitblt(sx, sy, cw, ch)
                 if client_frame is not None:
                     cap_mono = time.perf_counter()
@@ -718,6 +718,8 @@ class DesktopGameWindowCapture:
                     ensured_pw = self._dib_pw.ensure(ww, wh)
                     if ensured_pw is not None:
                         pw_dc, pw_arr = ensured_pw
+                        if window_only:
+                            pw_arr.fill(0)
                         ok = self._u32.PrintWindow(wintypes.HWND(hwnd), pw_dc, 2)
                         if ok:
                             cap_mono = time.perf_counter()
