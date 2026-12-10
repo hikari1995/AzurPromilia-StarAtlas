@@ -22,7 +22,7 @@ DATA_SOURCE_DETAIL = (
     "内置地图与探索点位源自开源社区共享数据，涵盖新芽山谷、弗利斯城邦与夏露露村三大区域点位、"
     "首领立绘与常用扫图路线。所有地图、图标与探索进度均在本机离线保存与使用。"
 )
-CAPTURE_DETAIL = "通过 D3D11 与 DXGI 捕捉桌面画面，在透明窗口绘制图层。纯视觉识别，零进程注入、零内存读写。"
+CAPTURE_DETAIL = "通过 Windows Graphics Capture 采集游戏窗口，使用 D3D11 在透明窗口绘制图层。纯视觉识别，零进程注入、零内存读写。"
 
 
 def resource_root() -> Path:

@@ -851,8 +851,9 @@ class D3D11GpuEngine:
 
     MAX_INSTANCES = 4096
 
-    def __init__(self) -> None:
+    def __init__(self, *, desktop_duplication: bool = True) -> None:
         self._u32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._desktop_duplication_enabled = desktop_duplication
         self._g32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self._dxgi = ctypes.WinDLL("dxgi", use_last_error=True)
         self._d3d11 = ctypes.WinDLL("d3d11", use_last_error=True)
@@ -1024,7 +1025,8 @@ class D3D11GpuEngine:
                 chosen_out, ctypes.byref(IID_IDXGIOutput1), ctypes.byref(self.output1)
             )
             _com_release(chosen_out)
-            self._recreate_duplication()
+            if self._desktop_duplication_enabled:
+                self._recreate_duplication()
 
     def _release_held_dupl_frame(self) -> None:
         if self._dupl_frame_held and self.dupl.value:
@@ -1561,22 +1563,6 @@ class D3D11GpuEngine:
         if ok:
             self._CopyResource(self.ctx, self.tex_game_vp, self.tex_gdi_compat)
         return ok
-
-    def read_viewport_bgra(self) -> np.ndarray:
-        """Read the captured game texture without shader downsampling."""
-        vw, vh = self._vp_size
-        self._ensure_roi_staging(vw, vh)
-        self._CopyResource(self.ctx, self.tex_roi_stage, self.tex_game_vp)
-        mapped = D3D11_MAPPED_SUBRESOURCE()
-        hr = self._Map(self.ctx, self.tex_roi_stage, 0, D3D11_MAP_READ, 0, ctypes.byref(mapped))
-        if hr < 0:
-            raise RuntimeError(f"Map full viewport failed: 0x{hr & 0xFFFFFFFF:08X}")
-        try:
-            pitch = int(mapped.RowPitch)
-            raw = (ctypes.c_ubyte * (pitch * vh)).from_address(mapped.pData)
-            return np.frombuffer(raw, dtype=np.uint8).reshape((vh, pitch))[:, :vw * 4].reshape((vh, vw, 4)).copy()
-        finally:
-            self._Unmap(self.ctx, self.tex_roi_stage, 0)
 
     def gpu_downsample_and_read_minimap(
         self,

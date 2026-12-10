@@ -1,12 +1,7 @@
-"""165Hz RTX 3080 Direct3D 11 + DirectComposition Frame-Locked GPU Overlay Controller (`v4.0`).
+"""Window capture and Direct3D 11 / DirectComposition map projection controller.
 
-Runs a dedicated high-priority Win32 + D3D11 + DXGI OutputDuplication thread (zero Python UI thread blocking):
-- Bakes authentic 3-layer Boss medallions, game chest sprites, 8-dir soft halo labels, and glass pills via
-  thread-safe `QImage` rasterization into the `2048x2048` RTX 3080 VRAM `GpuSpriteAtlas` once per unique sprite;
-- Grabs the game's 165Hz GPU texture directly in VRAM (`WDA_EXCLUDEFROMCAPTURE` prevents self-capture),
-  executes 0.5ms HLSL 1/4 anti-aliased downsample, solves the exact 3-DOF pose of THAT frame, and atomically
-  presents `LockedMapTexture + SDF Routes + Instanced Markers` in the SAME D3D11 Flip-Model SwapChain frame!
-- Keeps window capture independent of focus and aligns the overlay Z-order with the game when inactive.
+The WGC session captures the game HWND; the overlay is composed independently
+and follows the game window's Z-order when the game is inactive.
 """
 
 from __future__ import annotations
@@ -52,8 +47,6 @@ from .d3d11_compositor import (
     SWP_NOSIZE,
     SW_HIDE,
     SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE,
     WS_EX_LAYERED,
     WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP,
@@ -573,16 +566,12 @@ class D3D11FrameLockedOverlay:
         gps: GpsNavigator | None = None,
         *,
         allow_capture: bool = False,
-        debug_record_exclusion: bool = False,
-        debug_gpu_full_frame: bool = False,
     ) -> None:
         self.db = db
         self.engine = engine
         self.gps = gps if gps is not None else engine.gps
         self.web_port = web_port
         self.allow_capture = bool(allow_capture)
-        self.debug_record_exclusion = bool(debug_record_exclusion)
-        self.debug_gpu_full_frame = bool(debug_gpu_full_frame)
         self.interactive = False
         self.gps_draw_mode = False
         self._want_interactive: bool | None = None
@@ -603,7 +592,7 @@ class D3D11FrameLockedOverlay:
 
         self._hwnd: int = 0
         self._last_target_hwnd: int = 0
-        self._wda_excluded: bool = True
+        self._wda_excluded: bool = False
         self._wda_runtime_switches: int = 0
         self._visible: bool = False
         self._cur_rect: tuple[int, int, int, int] = (0, 0, 1920, 1080)
@@ -833,17 +822,8 @@ class D3D11FrameLockedOverlay:
         if not hwnd:
             raise RuntimeError(f"CreateWindowExW failed: err={ctypes.get_last_error()}")
 
-        # Lock WDA_EXCLUDEFROMCAPTURE ONCE before ShowWindow & before OutputDuplication starts:
-        # NEVER toggle SetWindowDisplayAffinity at runtime (eliminates DXGI_ERROR_ACCESS_LOST ping-pong & DWM flash 100%!)
+        # The overlay is a separate HWND; window-level capture excludes it naturally.
         self._u32.SetLayeredWindowAttributes(wintypes.HWND(hwnd), 0, 255, LWA_ALPHA)
-        exclude_overlay = not self.allow_capture or self.debug_record_exclusion
-        if exclude_overlay:
-            ok_wda = bool(self._u32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE))
-        else:
-            ok_wda = False
-        log.info("叠加层捕获排除 requested=%s applied=%s", exclude_overlay, ok_wda)
-        self._wda_excluded = ok_wda
-        self._wda_runtime_switches = 0
         self.engine.atw.register_hwnd(int(hwnd))
         return int(hwnd)
 
@@ -1889,7 +1869,7 @@ class D3D11FrameLockedOverlay:
     def _gpu_thread_main(self) -> None:
         gpu: D3D11GpuEngine | None = None
         try:
-            gpu = D3D11GpuEngine()
+            gpu = D3D11GpuEngine(desktop_duplication=False)
             self.gpu_adapter_name = gpu.adapter_name
             self.gpu_vram_mb = gpu.vram_mb
             self.wgc_info = {
@@ -1902,13 +1882,10 @@ class D3D11FrameLockedOverlay:
             self._hwnd = self._create_dcomp_hwnd()
             gpu.bind_hwnd(self._hwnd, 1920, 1080)
             gpu.present_frame(False, None)
-            # Align OutputDuplication session AFTER overlay HWND is bound with permanent WDA_EXCLUDEFROMCAPTURE
-            if not self.allow_capture:
-                gpu._recreate_duplication(force=True)
             self.wgc_info = {
-                "mode": "record_demo_obs" if self.allow_capture else ("dxgi_dupl_standby" if gpu.dupl_available else "standby"),
+                "mode": "record_demo_obs" if self.allow_capture else "standby",
                 "win11": sys.getwindowsversion().build >= 22000,
-                "dupl_ready": False if self.allow_capture else bool(gpu.dupl_available),
+                "dupl_ready": False,
                 "wda_excluded": self._wda_excluded,
                 "wda_runtime_switches": self._wda_runtime_switches,
                 "fallback_frames": 0,
@@ -1916,9 +1893,9 @@ class D3D11FrameLockedOverlay:
             }
             baker = GpuSpriteBaker(gpu.atlas)
             if self.allow_capture:
-                log.info("可录屏演示模式已启用（OBS/录屏软件可见叠加层，采集走单窗口零重影模式）")
+                log.info("录屏演示模式已启用")
             else:
-                log.info("D3D11 初始化完成 DXGI ready=%s", gpu.dupl_available)
+                log.info("D3D11 初始化完成 WGC available=%s adapter=%s", gpu.wgc.available, self.gpu_adapter_name)
         except Exception as exc:
             log.exception("D3D11 / DXGI 初始化失败")
             self.init_error = str(exc)
@@ -1930,9 +1907,6 @@ class D3D11FrameLockedOverlay:
         self._ready_evt.set()
 
         is_win11_or_newer = sys.getwindowsversion().build >= 22000
-        debug_full_frame = self.debug_gpu_full_frame
-        log.info("投影诊断参数 record_demo=%s record_exclusion=%s gpu_full_frame=%s adapter=%s",
-                 self.allow_capture, self.debug_record_exclusion, debug_full_frame, self.gpu_adapter_name)
         next_frame_log = 0.0
         last_state_ver = -1
         last_gps_ver = -1
@@ -1941,8 +1915,6 @@ class D3D11FrameLockedOverlay:
         last_anim_present_mono = 0.0
         was_locked_blit = False
         was_foreground = None
-        dupl_ever_ok = bool(gpu.dupl_available)
-        dupl_unavail_streak = 0
         capture_status = None
         next_status_log = 0.
         fallback_frames = 0
@@ -2049,8 +2021,6 @@ class D3D11FrameLockedOverlay:
                     was_locked_blit = False
                     self._ui_dirty = True
                     if is_fg:
-                        if was_foreground is False and not is_win11_or_newer:
-                            gpu.wgc.stop_session()
                         self._u32.SetWindowPos(
                             wintypes.HWND(self._hwnd), HWND_TOPMOST, 0, 0, 0, 0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
@@ -2080,8 +2050,7 @@ class D3D11FrameLockedOverlay:
                     self._u32.ShowWindow(wintypes.HWND(self._hwnd), SW_HIDE)
                     self._visible = False
 
-                # Foreground: preserve the existing fast WGC/DXGI path.
-                # Background: capture the game HWND only; desktop duplication can include occluding apps.
+                # Capture the game HWND independently of its focus or overlay visibility.
                 t_cap0 = time.perf_counter()
                 acq = "unavailable"
                 cap_tag = "none"
@@ -2117,29 +2086,15 @@ class D3D11FrameLockedOverlay:
                     time.sleep(0.004)
                     continue
 
-                if is_win11_or_newer or not is_fg:
-                    acq_w = gpu.wgc.acquire_window_viewport(target_hwnd, vp_rect)
-                    if (gpu.wgc.borderless or not is_fg) and acq_w in ("new_frame", "timeout"):
-                        acq = acq_w
-                        cap_tag = "wgc_vram_borderless" if gpu.wgc.borderless else "wgc_window"
-                    else:
-                        gpu.wgc.stop_session()
-
-                if acq == "unavailable" and is_fg:
-                    acq_d = gpu.acquire_duplication_viewport(vp_rect, timeout_ms=8)
-                    if acq_d in ("new_frame", "timeout"):
-                        acq = acq_d
-                        cap_tag = "dxgi_dupl_borderless"
-                        dupl_ever_ok = True
-                        dupl_unavail_streak = 0
-                    else:
-                        dupl_unavail_streak += 1
+                acq_w = gpu.wgc.acquire_window_viewport(target_hwnd, vp_rect)
+                if acq_w in ("new_frame", "timeout"):
+                    acq = acq_w
+                    cap_tag = "wgc_vram_borderless" if gpu.wgc.borderless else "wgc_window"
+                else:
+                    gpu.wgc.stop_session()
 
                 self.wgc_info = {
-                    "mode": cap_tag if acq != "unavailable" else (
-                        "background_printwindow" if not is_fg else
-                        ("dxgi_recovering" if dupl_ever_ok else "fallback_compat")
-                    ),
+                    "mode": cap_tag if acq != "unavailable" else "window_printwindow",
                     "foreground": is_fg,
                     "target_hwnd": target_hwnd,
                     "overlay_visible": self._visible,
@@ -2163,47 +2118,36 @@ class D3D11FrameLockedOverlay:
                     gpu.present_frame(False, None)
                     was_locked_blit = False
                 if acq == "new_frame":
-                    if debug_full_frame:
-                        frame = gpu.read_viewport_bgra()
-                        pt = wintypes.POINT()
-                        self._u32.GetCursorPos(ctypes.byref(pt))
-                        snap = self.engine.process_frame(
-                            frame, screen_rect=vp_rect, hwnd=target_hwnd, title=target_title,
-                            cursor_xy=(int(pt.x), int(pt.y)), capture_mono=t_cap0,
-                            capture_ms=(time.perf_counter() - t_cap0) * 1000.0,
-                            capture_method=cap_tag + "_full_frame",
-                        )
-                    else:
-                        now_wall = time.time()
-                        want_probes = (last_mode == "overworld") and ((now_wall - last_overworld_probe_ts) >= 0.26)
-                        if want_probes:
-                            last_overworld_probe_ts = now_wall
-                        used_fast_mm = (last_mode == "big_map") and (not want_probes)
-                        sub_gray, mm_bgra, probes = gpu.gpu_downsample_and_read_minimap(
-                            read_overworld_probes=want_probes,
-                            big_map_fast_hint=used_fast_mm,
-                        )
-                        # If player just closed Big Map on this frame, fetch full 282x262 minimap ROI in 0.07ms so frame #1 GPS locks!
-                        if used_fast_mm and detect_minimap_player_heading(mm_bgra, full_size=(vw, vh)) is not None:
-                            mm_bgra, probes = gpu.gpu_read_full_minimap_roi(read_overworld_probes=True)
-                            want_probes = True
-                            last_overworld_probe_ts = now_wall
-                        cap_ms = (time.perf_counter() - t_cap0) * 1000.0
+                    now_wall = time.time()
+                    want_probes = (last_mode == "overworld") and ((now_wall - last_overworld_probe_ts) >= 0.26)
+                    if want_probes:
+                        last_overworld_probe_ts = now_wall
+                    used_fast_mm = (last_mode == "big_map") and (not want_probes)
+                    sub_gray, mm_bgra, probes = gpu.gpu_downsample_and_read_minimap(
+                        read_overworld_probes=want_probes,
+                        big_map_fast_hint=used_fast_mm,
+                    )
+                    # If player just closed Big Map on this frame, fetch full 282x262 minimap ROI in 0.07ms so frame #1 GPS locks!
+                    if used_fast_mm and detect_minimap_player_heading(mm_bgra, full_size=(vw, vh)) is not None:
+                        mm_bgra, probes = gpu.gpu_read_full_minimap_roi(read_overworld_probes=True)
+                        want_probes = True
+                        last_overworld_probe_ts = now_wall
+                    cap_ms = (time.perf_counter() - t_cap0) * 1000.0
 
-                        pt = wintypes.POINT()
-                        self._u32.GetCursorPos(ctypes.byref(pt))
-                        snap = self.engine.process_gpu_frame(
-                            sub_gray,
-                            mm_bgra,
-                            probes=probes if want_probes else None,
-                            screen_rect=vp_rect,
-                            hwnd=target_hwnd,
-                            title=target_title,
-                            cursor_xy=(int(pt.x), int(pt.y)),
-                            capture_mono=t_cap0,
-                            capture_ms=cap_ms,
-                            capture_method=cap_tag,
-                        )
+                    pt = wintypes.POINT()
+                    self._u32.GetCursorPos(ctypes.byref(pt))
+                    snap = self.engine.process_gpu_frame(
+                        sub_gray,
+                        mm_bgra,
+                        probes=probes if want_probes else None,
+                        screen_rect=vp_rect,
+                        hwnd=target_hwnd,
+                        title=target_title,
+                        cursor_xy=(int(pt.x), int(pt.y)),
+                        capture_mono=t_cap0,
+                        capture_ms=cap_ms,
+                        capture_method=cap_tag,
+                    )
 
                     # Auto-restore 100% mouse passthrough & return focus to the game the instant player closes Big Map!
                     if last_mode == "big_map" and snap.mode != "big_map" and (self.interactive or self.gps_draw_mode):
@@ -2226,14 +2170,10 @@ class D3D11FrameLockedOverlay:
                     present_hr = gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
                     if t_loop0 >= next_frame_log:
                         next_frame_log = t_loop0 + 3.0
-                        log.info("投影诊断 backend=%s full_frame=%s mode=%s player=%s map=%s instances=%d visible=%s hwnd=%s locked_blit=%s present=0x%08X",
-                                 cap_tag, debug_full_frame, snap.mode, snap.player_known, snap.big_map_view is not None,
-                                 len(inst) if inst is not None else 0, win32gui.IsWindowVisible(self._hwnd),
-                                 self._hwnd, lock_blit, present_hr & 0xFFFFFFFF)
-                        if debug_full_frame:
-                            sampled = frame[::24, ::24, :3]
-                            log.info("GPU完整帧诊断 size=%s mean=%.1f std=%.1f",
-                                     frame.shape, float(sampled.mean()), float(sampled.std()))
+                        log.debug("投影 backend=%s mode=%s player=%s map=%s instances=%d visible=%s hwnd=%s locked_blit=%s present=0x%08X",
+                                  cap_tag, snap.mode, snap.player_known, snap.big_map_view is not None,
+                                  len(inst) if inst is not None else 0, win32gui.IsWindowVisible(self._hwnd),
+                                  self._hwnd, lock_blit, present_hr & 0xFFFFFFFF)
                     now_end = time.perf_counter()
                     self.gpu_present_ms = round((now_end - t_p0) * 1000.0, 2)
                     last_anim_present_mono = now_end
@@ -2244,9 +2184,7 @@ class D3D11FrameLockedOverlay:
                     inst_fps = min(240.0, 1.0 / dt_loop)
                     self.gpu_fps_ema = round(inst_fps if self.gpu_fps_ema <= 0.0 else (0.85 * self.gpu_fps_ema + 0.15 * inst_fps), 1)
 
-                    # CRITICAL 165Hz VSync Pacing:
-                    # In `big_map` mode, DO NOT `time.sleep` after Present! `AcquireNextFrame(timeout_ms=8)` paces directly
-                    # to DWM's hardware 165Hz (6.06ms) VSync event with zero timer-jitter beat drops!
+                    # WGC supplies new frames; limit overworld processing to the existing GPS cadence.
                     if snap.mode != "big_map":
                         if snap.mode == "overworld":
                             gps_act = bool(self.gps is not None and self.gps.get_snapshot().active)
@@ -2279,11 +2217,14 @@ class D3D11FrameLockedOverlay:
                         gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
                         last_anim_present_mono = time.perf_counter()
                     elif cap_tag.startswith("wgc_"):
-                        # Only non-blocking Win11 WGC TryGetNextFrame needs a 1.5ms micro-yield; DXGI already waited 8ms in kernel!
+                        # WGC TryGetNextFrame is non-blocking.
                         time.sleep(0.0015)
 
-                elif not is_fg:
-                    # WGC is unavailable: use the target window's own PrintWindow surface.
+                else:
+                    # Fall back to the game window surface only, avoiding desktop feedback.
+                    if was_locked_blit:
+                        gpu.present_frame(False, None)
+                        was_locked_blit = False
                     fallback_frames += 1
                     cap_fb = self.engine.capture.capture_viewport(window_only=True)
                     if cap_fb is not None:
@@ -2292,47 +2233,19 @@ class D3D11FrameLockedOverlay:
                             vp_frame, screen_rect=srect, hwnd=thwnd, title=ttitle,
                             cursor_xy=cxy, capture_mono=cmono, capture_ms=cms, capture_method=method
                         )
-                        last_mode = snap.mode
-                        inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]), use_atw=False)
-                        gpu.present_frame(False, inst)
-                    else:
-                        gpu.present_frame(False, None)
-                    time.sleep(0.035)
-
-                elif dupl_ever_ok:
-                    # Transient desktop transition (e.g. UAC / mode switch) on a confirmed DXGI Duplication desktop:
-                    # NEVER flip WDA or trigger slow 26ms PrintWindow/BitBlt ping-pong! Wait quietly for _recreate_duplication.
-                    if (dupl_unavail_streak >= 25 or not self.db.overlay_bigmap_enabled) and was_locked_blit:
-                        gpu.present_frame(False, None)
-                        was_locked_blit = False
-                    time.sleep(0.004)
-
-                elif dupl_unavail_streak >= 15:
-                    # Dedicated compatibility path ONLY for virtual-display headless machines where DuplicateOutput never existed
-                    fallback_frames += 1
-                    cap_fb = self.engine.capture.capture_viewport()
-                    if cap_fb is not None:
-                        vp_frame, srect, thwnd, ttitle, cxy, cmono, cms, _ = cap_fb
-                        gpu.upload_cpu_bgra_to_viewport(
-                            vp_frame if vp_frame.shape[2] == 4 else np.dstack([vp_frame, np.full(vp_frame.shape[:2], 255, dtype=np.uint8)])
-                        )
-                        snap = self.engine.process_frame(
-                            vp_frame, screen_rect=srect, hwnd=thwnd, title=ttitle,
-                            cursor_xy=cxy, capture_mono=cmono, capture_ms=cms, capture_method="d3d11_dib_fallback"
-                        )
                         if last_mode == "big_map" and snap.mode != "big_map" and (self.interactive or self.gps_draw_mode):
                             self.interactive = False
                             self.gps_draw_mode = False
                             self._hovered_poi = None
-                            self._apply_win32_passthrough(True, return_focus_hwnd=target_hwnd)
+                            self._apply_win32_passthrough(True, return_focus_hwnd=target_hwnd if is_fg else 0)
                         last_mode = snap.mode
-                        lock_blit = (is_fg and self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None)
-                        inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]))
-                        gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
-                        was_locked_blit = lock_blit
-                    time.sleep(0.008)
-                else:
-                    time.sleep(0.004)
+                        inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]), use_atw=False)
+                        gpu.present_frame(False, inst)
+                    else:
+                        self.engine.set_capture_idle()
+                        last_mode = "idle"
+                        gpu.present_frame(False, None)
+                    time.sleep(0.035)
         finally:
             if self._hwnd:
                 try:
