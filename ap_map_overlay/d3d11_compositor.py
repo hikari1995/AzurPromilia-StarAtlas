@@ -1562,6 +1562,22 @@ class D3D11GpuEngine:
             self._CopyResource(self.ctx, self.tex_game_vp, self.tex_gdi_compat)
         return ok
 
+    def read_viewport_bgra(self) -> np.ndarray:
+        """Read the captured game texture without shader downsampling."""
+        vw, vh = self._vp_size
+        self._ensure_roi_staging(vw, vh)
+        self._CopyResource(self.ctx, self.tex_roi_stage, self.tex_game_vp)
+        mapped = D3D11_MAPPED_SUBRESOURCE()
+        hr = self._Map(self.ctx, self.tex_roi_stage, 0, D3D11_MAP_READ, 0, ctypes.byref(mapped))
+        if hr < 0:
+            raise RuntimeError(f"Map full viewport failed: 0x{hr & 0xFFFFFFFF:08X}")
+        try:
+            pitch = int(mapped.RowPitch)
+            raw = (ctypes.c_ubyte * (pitch * vh)).from_address(mapped.pData)
+            return np.frombuffer(raw, dtype=np.uint8).reshape((vh, pitch))[:, :vw * 4].reshape((vh, vw, 4)).copy()
+        finally:
+            self._Unmap(self.ctx, self.tex_roi_stage, 0)
+
     def gpu_downsample_and_read_minimap(
         self,
         read_overworld_probes: bool = False,

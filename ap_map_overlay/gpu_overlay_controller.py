@@ -1927,6 +1927,8 @@ class D3D11FrameLockedOverlay:
         self._ready_evt.set()
 
         is_win11_or_newer = sys.getwindowsversion().build >= 22000
+        debug_full_frame = os.environ.get("AP_DEBUG_GPU_FULL_FRAME") == "1"
+        next_frame_log = 0.0
         last_state_ver = -1
         last_gps_ver = -1
         last_mode = "idle"
@@ -2151,36 +2153,47 @@ class D3D11FrameLockedOverlay:
                     gpu.present_frame(False, None)
                     was_locked_blit = False
                 if acq == "new_frame":
-                    now_wall = time.time()
-                    want_probes = (last_mode == "overworld") and ((now_wall - last_overworld_probe_ts) >= 0.26)
-                    if want_probes:
-                        last_overworld_probe_ts = now_wall
-                    used_fast_mm = (last_mode == "big_map") and (not want_probes)
-                    sub_gray, mm_bgra, probes = gpu.gpu_downsample_and_read_minimap(
-                        read_overworld_probes=want_probes,
-                        big_map_fast_hint=used_fast_mm,
-                    )
-                    # If player just closed Big Map on this frame, fetch full 282x262 minimap ROI in 0.07ms so frame #1 GPS locks!
-                    if used_fast_mm and detect_minimap_player_heading(mm_bgra, full_size=(vw, vh)) is not None:
-                        mm_bgra, probes = gpu.gpu_read_full_minimap_roi(read_overworld_probes=True)
-                        want_probes = True
-                        last_overworld_probe_ts = now_wall
-                    cap_ms = (time.perf_counter() - t_cap0) * 1000.0
+                    if debug_full_frame:
+                        frame = gpu.read_viewport_bgra()
+                        pt = wintypes.POINT()
+                        self._u32.GetCursorPos(ctypes.byref(pt))
+                        snap = self.engine.process_frame(
+                            frame, screen_rect=vp_rect, hwnd=target_hwnd, title=target_title,
+                            cursor_xy=(int(pt.x), int(pt.y)), capture_mono=t_cap0,
+                            capture_ms=(time.perf_counter() - t_cap0) * 1000.0,
+                            capture_method=cap_tag + "_full_frame",
+                        )
+                    else:
+                        now_wall = time.time()
+                        want_probes = (last_mode == "overworld") and ((now_wall - last_overworld_probe_ts) >= 0.26)
+                        if want_probes:
+                            last_overworld_probe_ts = now_wall
+                        used_fast_mm = (last_mode == "big_map") and (not want_probes)
+                        sub_gray, mm_bgra, probes = gpu.gpu_downsample_and_read_minimap(
+                            read_overworld_probes=want_probes,
+                            big_map_fast_hint=used_fast_mm,
+                        )
+                        # If player just closed Big Map on this frame, fetch full 282x262 minimap ROI in 0.07ms so frame #1 GPS locks!
+                        if used_fast_mm and detect_minimap_player_heading(mm_bgra, full_size=(vw, vh)) is not None:
+                            mm_bgra, probes = gpu.gpu_read_full_minimap_roi(read_overworld_probes=True)
+                            want_probes = True
+                            last_overworld_probe_ts = now_wall
+                        cap_ms = (time.perf_counter() - t_cap0) * 1000.0
 
-                    pt = wintypes.POINT()
-                    self._u32.GetCursorPos(ctypes.byref(pt))
-                    snap = self.engine.process_gpu_frame(
-                        sub_gray,
-                        mm_bgra,
-                        probes=probes if want_probes else None,
-                        screen_rect=vp_rect,
-                        hwnd=target_hwnd,
-                        title=target_title,
-                        cursor_xy=(int(pt.x), int(pt.y)),
-                        capture_mono=t_cap0,
-                        capture_ms=cap_ms,
-                        capture_method=cap_tag,
-                    )
+                        pt = wintypes.POINT()
+                        self._u32.GetCursorPos(ctypes.byref(pt))
+                        snap = self.engine.process_gpu_frame(
+                            sub_gray,
+                            mm_bgra,
+                            probes=probes if want_probes else None,
+                            screen_rect=vp_rect,
+                            hwnd=target_hwnd,
+                            title=target_title,
+                            cursor_xy=(int(pt.x), int(pt.y)),
+                            capture_mono=t_cap0,
+                            capture_ms=cap_ms,
+                            capture_method=cap_tag,
+                        )
 
                     # Auto-restore 100% mouse passthrough & return focus to the game the instant player closes Big Map!
                     if last_mode == "big_map" and snap.mode != "big_map" and (self.interactive or self.gps_draw_mode):
@@ -2201,6 +2214,13 @@ class D3D11FrameLockedOverlay:
                         baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]), use_atw=False
                     )
                     gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
+                    if debug_full_frame and t_loop0 >= next_frame_log:
+                        next_frame_log = t_loop0 + 3.0
+                        sampled = frame[::24, ::24, :3]
+                        log.info("GPU完整帧诊断 backend=%s size=%s mean=%.1f std=%.1f mode=%s player=%s map=%s instances=%d visible=%s",
+                                 cap_tag, frame.shape, float(sampled.mean()), float(sampled.std()),
+                                 snap.mode, snap.player_known, snap.big_map_view is not None,
+                                 len(inst) if inst is not None else 0, self._visible)
                     now_end = time.perf_counter()
                     self.gpu_present_ms = round((now_end - t_p0) * 1000.0, 2)
                     last_anim_present_mono = now_end
