@@ -2039,6 +2039,8 @@ class D3D11FrameLockedOverlay:
                     was_locked_blit = False
                     self._ui_dirty = True
                     if is_fg:
+                        if was_foreground is False and not is_win11_or_newer:
+                            gpu.wgc.stop_session()
                         self._u32.SetWindowPos(
                             wintypes.HWND(self._hwnd), HWND_TOPMOST, 0, 0, 0, 0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
