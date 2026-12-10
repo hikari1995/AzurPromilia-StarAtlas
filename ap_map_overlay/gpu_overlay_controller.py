@@ -15,6 +15,7 @@ import ctypes
 from ctypes import wintypes
 import logging
 import math
+import os
 from pathlib import Path
 import sys
 import threading
@@ -832,10 +833,12 @@ class D3D11FrameLockedOverlay:
         # Lock WDA_EXCLUDEFROMCAPTURE ONCE before ShowWindow & before OutputDuplication starts:
         # NEVER toggle SetWindowDisplayAffinity at runtime (eliminates DXGI_ERROR_ACCESS_LOST ping-pong & DWM flash 100%!)
         self._u32.SetLayeredWindowAttributes(wintypes.HWND(hwnd), 0, 255, LWA_ALPHA)
-        if self.allow_capture:
-            ok_wda = False
-        else:
+        exclude_overlay = not self.allow_capture or os.environ.get("AP_DEBUG_RECORD_EXCLUSION") == "1"
+        if exclude_overlay:
             ok_wda = bool(self._u32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE))
+        else:
+            ok_wda = False
+        log.info("叠加层捕获排除 requested=%s applied=%s", exclude_overlay, ok_wda)
         self._wda_excluded = ok_wda
         self._wda_runtime_switches = 0
         self.engine.atw.register_hwnd(int(hwnd))
