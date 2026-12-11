@@ -3,6 +3,12 @@
   <h1>蓝色星原领航台 · 星图 (StarAtlas) v1.1.1</h1>
   <p><b>面向《蓝色星原：旅谣》的纯视觉免费开源桌面领航台 · 主打零打扰原生游戏体验</b></p>
   <p>
+    <b>简体中文</b> ·
+    <a href="README_EN.md">English</a> ·
+    <a href="README_JA.md">日本語</a> ·
+    <a href="README_KO.md">한국어</a>
+  </p>
+  <p>
     <sub>作者：<b>天之圣杯hikari</b> · 永久免费开源 · 严禁任何形式的倒卖与收费打包 · QQ 交流群：<b>535714492</b></sub>
   </p>
 </div>
@@ -37,7 +43,7 @@
 ![游戏小地图原生 GPS 领航与自动切站效果](docs/images/ingame_minimap_gps.jpg)
 ![游戏大地图 165Hz 实时投影演示](docs/images/ingame_bigmap.jpg)
 
-| 新版 v1.1.0 桌面主控台（含工坊直达与航道透明度） | 多账号档案 / 云游戏绑定 / 自定义热键 |
+| 新版 v1.1 桌面主控台（含工坊直达与航道透明度） | 多账号档案 / 云游戏绑定 / 自定义热键 |
 | :---: | :---: |
 | ![新版主控台](docs/images/v110_hub_home.jpg) | ![多账号与热键](docs/images/v110_profiles_hotkeys.jpg) |
 
