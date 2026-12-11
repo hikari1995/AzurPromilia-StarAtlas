@@ -179,7 +179,7 @@ class ReleaseHubTests(unittest.TestCase):
         h.select_tab(4)
         self.assertEqual(len(h.preset_buttons), 43)
         boot = self.api("/api/bootstrap")
-        self.assertEqual(boot["app_version"], "v1.1.0")
+        self.assertEqual(boot["app_version"], "v1.1.1")
         for area in boot["areas"]:
             aid = area["area_id"]
             h.preset_area.setCurrentIndex(h.preset_area.findData(aid))
@@ -405,7 +405,7 @@ class ReleaseHubTests(unittest.TestCase):
             self.assertIsNone(cap.match_priority("Other", name))
 
     def test_05_public_text_and_manifest(self):
-        self.assertEqual(app_meta.APP_VERSION, "v1.1.0")
+        self.assertEqual(app_meta.APP_VERSION, "v1.1.1")
         self.assertEqual(app_meta.ENGINE_VERSION, "1.0-d3d11-165hz-desktop")
         self.assertEqual(app_meta.OVERLAY_TITLE, "星图 v1.1 · 桌面165Hz")
         for name in ("ap_map_overlay/control_hub_window.py", "ap_map_overlay/app_meta.py", "run_overlay.py",

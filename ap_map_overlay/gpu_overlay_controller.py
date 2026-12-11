@@ -2092,6 +2092,19 @@ class D3D11FrameLockedOverlay:
         self._apply_win32_passthrough(not any(new_modes), return_focus_hwnd=self._last_target_hwnd if foreground else 0)
         return True
 
+    def _first_visible_above(self, target_hwnd: int, *, skip_overlay: bool = False) -> int:
+        cur = win32gui.GetWindow(target_hwnd, win32con.GW_HWNDPREV)
+        steps = 0
+        while cur and steps < 256:
+            if cur == self._hwnd:
+                if not skip_overlay:
+                    return cur
+            elif not (win32gui.IsWindow(cur) and not win32gui.IsWindowVisible(cur)):
+                return cur
+            cur = win32gui.GetWindow(cur, win32con.GW_HWNDPREV)
+            steps += 1
+        return 0
+
     def _place_background_overlay(self, target_hwnd: int) -> bool:
         """Insert immediately above the target, in its own topmost/non-topmost band."""
         flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER
@@ -2104,13 +2117,16 @@ class D3D11FrameLockedOverlay:
             above = win32gui.GetWindow(target_hwnd, win32con.GW_HWNDPREV)
             if above == self._hwnd:
                 return True
+            if above and win32gui.IsWindow(above) and not win32gui.IsWindowVisible(above):
+                if self._first_visible_above(above) == self._hwnd:
+                    return True
             if not above:
                 above = win32con.HWND_TOPMOST if target_topmost else win32con.HWND_TOP
             elif not target_topmost and win32gui.GetWindowLong(above, GWL_EXSTYLE) & WS_EX_TOPMOST:
                 # Inserting after a topmost HWND could promote us across the band boundary.
                 above = win32con.HWND_TOP
             win32gui.SetWindowPos(self._hwnd, above, 0, 0, 0, 0, flags)
-            return win32gui.GetWindow(target_hwnd, win32con.GW_HWNDPREV) == self._hwnd
+            return self._first_visible_above(target_hwnd) == self._hwnd
         except win32gui.error:
             return False
 
@@ -2120,10 +2136,19 @@ class D3D11FrameLockedOverlay:
         hwnd = wintypes.HWND(self._hwnd)
         if visible:
             if topmost:
+                # Cross-band promotion from visible non-topmost to topmost can drop a DComp
+                # WS_EX_NOREDIRECTIONBITMAP surface on Win11 unless the surface is hidden first.
+                swp_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+                try:
+                    if (self._visible and win32gui.IsWindow(self._hwnd)
+                            and not (win32gui.GetWindowLong(self._hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)):
+                        self._u32.ShowWindow(hwnd, SW_HIDE)
+                        swp_flags |= SWP_FRAMECHANGED
+                except win32gui.error:
+                    pass
                 # Foreground activation must raise above fullscreen/topmost game & streaming windows atomically.
                 self._visible = bool(self._u32.SetWindowPos(
-                    hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+                    hwnd, HWND_TOPMOST, 0, 0, 0, 0, swp_flags
                 ))
             else:
                 # Background show preserves the verified Z-order directly above the unfocused game.
@@ -2166,11 +2191,9 @@ class D3D11FrameLockedOverlay:
         if not self._win11:
             return True
         try:
-            if bool(win32gui.GetWindowLong(target_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST):
-                return True
+            return bool(win32gui.GetWindowLong(target_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
         except Exception:
             return True
-        return self._is_target_fullscreen(target_hwnd)
 
     def _probe_overlay_window_state(self, target_hwnd: int) -> dict[str, Any]:
         info: dict[str, Any] = {
@@ -2441,6 +2464,8 @@ class D3D11FrameLockedOverlay:
                         or not current_client(target_hwnd, vp_rect, self._hwnd, require_foreground=is_fg)):
                     self._present(gpu, False, None)
                     was_locked_blit = False
+                    last_overworld_instances = None
+                    last_base_key = None
                     if should_log_status:
                         capture_status = status
                         next_status_log = t_loop0 + 1.0

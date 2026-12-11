@@ -39,6 +39,7 @@ class CompassTarget:
     distance_m: float
     label: str = ""
     opacity: float = 1.0
+    waypoint_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,7 +581,7 @@ class StarCompass:
         return False
 
     def snapshot(self, snap: VisionSnapshot, target: GpsWaypoint | None, projection_scale: float,
-                 *, now: float | None = None) -> StarCompassState:
+                 *, now: float | None = None, waypoint_index: int | None = None) -> StarCompassState:
         view = self.heading.angle
         if (self.context is None or snap.mode != "overworld" or not snap.player_known
                 or self.frame != snap.frame_id or view is None):
@@ -589,7 +590,8 @@ class StarCompass:
         if target is not None and target.area_id == snap.active_area_id:
             bearing = map_bearing(target.native_px - snap.player_npx, target.native_py - snap.player_npy)
             distance = math.hypot(target.world_x - snap.player_wx, target.world_z - snap.player_wz)
-            gps = CompassTarget(relative_bearing(bearing, view), distance, target.label)
+            gps = CompassTarget(relative_bearing(bearing, view), distance, target.label,
+                                waypoint_index=waypoint_index)
         scale = snap.mm_1080_px_per_native * projection_scale
         now = self.last_observation if now is None else now
         opacity = self.radar.opacity(now)

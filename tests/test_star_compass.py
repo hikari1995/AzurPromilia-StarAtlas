@@ -809,6 +809,11 @@ class CompassIntegrationTests(unittest.TestCase):
             self.assertAlmostEqual(active.gps.angle_deg, 0, delta=4)
             self.assertAlmostEqual(active.gps.distance_m, 84, delta=.02)
             self.assertEqual(active.gps.label, "东门")
+            self.assertEqual(active.gps.waypoint_index, 1)
+            self.gps.add_waypoint_native(100000, 4096+120*proj.scale, 4096, label="二号点", snap_poi_radius_px=0)
+            self.gps.set_active_index(1)
+            self.assertEqual(self.engine.get_snapshot().star_compass.gps.waypoint_index, 2)
+            self.gps.set_active_index(0)
             for _ in range(5):
                 self.engine.get_snapshot()
             self.chime.assert_called_once_with()
@@ -910,6 +915,30 @@ class CompassIntegrationTests(unittest.TestCase):
         (self.review / "pixel-metrics.json").write_text(json.dumps(dict(
             width=1280, height=720, idle_alpha_sum=0, active_pixels=int(ink.sum()),
             coverage_percent=round(100*coverage, 4)), indent=2), encoding="utf-8")
+
+    def test_gps_compass_displays_waypoint_index_with_distance(self):
+        plain = StarCompassState(True, CompassTarget(35, 84, "东门"))
+        indexed = StarCompassState(True, CompassTarget(35, 84, "东门", waypoint_index=12))
+        plain_sprites = list(compass_sprites(plain, 1280, 720))
+        indexed_sprites = list(compass_sprites(indexed, 1280, 720))
+        # "84m" (3 glyphs) + arc (1) = 4; "#12 84m" (7 glyphs) + arc (1) = 8.
+        self.assertEqual(len(plain_sprites), 4)
+        self.assertEqual(len(indexed_sprites), 8)
+        # Smoother preserves waypoint_index across interpolation and updates when switching checkpoints.
+        smoother = _StarCompassSmoother()
+        s1 = smoother.update(indexed, 1.0)
+        self.assertEqual(s1.gps.waypoint_index, 12)
+        s2 = smoother.update(StarCompassState(True, CompassTarget(45, 50, "南门", waypoint_index=13)), 1.02)
+        self.assertEqual(s2.gps.waypoint_index, 13)
+        # Special kibo radar remains distance-only even if waypoint_index is set.
+        kibo_only = StarCompassState(True, kibo=CompassTarget(-61, 62, waypoint_index=5))
+        # arc (1) + icon (1) + "62m" (3 glyphs) = 5.
+        self.assertEqual(len(list(compass_sprites(kibo_only, 1280, 720))), 5)
+        # Rendered pixels with waypoint index stay outside center and within coverage budget.
+        rgba = pixels(canvas(indexed))
+        ink = rgba[:, :, 3] > 0
+        self.assertFalse(ink[300:420, 580:700].any())
+        self.assertGreater(np.count_nonzero(ink), np.count_nonzero(pixels(canvas(plain))[:, :, 3] > 0))
 
     def test_real_qt_widget_and_offscreen_d3d11_match_at_multiple_sizes(self):
         snap = replace(LOCK, star_compass=DEMO)

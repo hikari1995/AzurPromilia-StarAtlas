@@ -348,7 +348,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_release_notes_button_and_startup_popup_once(self):
         versions = [entry["version"] for entry in app_meta.RELEASE_NOTES]
-        self.assertEqual(versions[:2], ["v1.1.0", "v1.0.1"])
+        self.assertEqual(versions[:2], ["v1.1.1", "v1.1.0"])
 
         # Automated offscreen test mode does not auto-popup by default.
         hub_default = self.window()
@@ -364,7 +364,7 @@ class UpdateTests(unittest.TestCase):
         dlg = hub1.release_dialog
         self.assertEqual(dlg.mode, "whats_new")
         self.assertIn(APP_VERSION, dlg.title_label.text())
-        self.assertIn("Alt+E", dlg.content_edit.toPlainText())
+        self.assertIn("Win11", dlg.content_edit.toPlainText())
         self.assertEqual(self.db.last_seen_version, "")
         dlg.close_btn.click()
         self.app.processEvents()
@@ -384,6 +384,7 @@ class UpdateTests(unittest.TestCase):
         self.assertIsInstance(history, ReleaseNotesDialog)
         self.assertEqual(history.mode, "history")
         text = history.content_edit.toPlainText()
+        self.assertIn("v1.1.1", text)
         self.assertIn("v1.1.0", text)
         self.assertIn("v1.0.1", text)
         history.reject()

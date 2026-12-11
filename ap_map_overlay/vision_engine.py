@@ -1104,12 +1104,17 @@ class VisionEngine:
             if snap.mode == "overworld":
                 with self.db.profile_access():
                     if self._configure_compass(snap):
-                        target = (self.gps.get_snapshot().target
-                                  if self.gps is not None and self.db.overlay_minimap_gps_enabled else None)
+                        gps_snap = (self.gps.get_snapshot()
+                                    if self.gps is not None and self.db.overlay_minimap_gps_enabled else None)
+                        target = gps_snap.target if gps_snap is not None else None
+                        waypoint_index = (gps_snap.active_idx + 1) if (gps_snap is not None and target is not None) else None
                         # Age the last captured observation even when WGC/DXGI times out.
                         elapsed = time.perf_counter() - self._compass_received_mono
-                        compass = self._compass.snapshot(snap, target, self.db.areas[snap.active_area_id].projection.scale,
-                                                         now=self._compass.last_observation + elapsed)
+                        compass = self._compass.snapshot(
+                            snap, target, self.db.areas[snap.active_area_id].projection.scale,
+                            now=self._compass.last_observation + elapsed,
+                            waypoint_index=waypoint_index,
+                        )
             elif self._compass.context is not None:
                 self._compass.reset()
             return replace(snap, recent_toasts=tuple(active_toasts), star_compass=compass)

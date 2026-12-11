@@ -4,7 +4,7 @@ import sys
 
 APP_NAME = "蓝色星原领航台"
 APP_SHORT_NAME = "星图"
-APP_VERSION = "v1.1.0"
+APP_VERSION = "v1.1.1"
 ENGINE_VERSION = "1.0-d3d11-165hz-desktop"
 
 # Author & community metadata
@@ -28,6 +28,15 @@ CAPTURE_DETAIL = (
 )
 
 RELEASE_NOTES: tuple[dict[str, object], ...] = (
+    {
+        "version": "v1.1.1",
+        "date": "2026-12-11",
+        "title": "Win11 无边框全屏修复与罗盘序号显示",
+        "items": (
+            "Win11 前台隐身修复：修复 Windows 11 无边框全屏与隐藏辅助窗口误触发前台遮罩隐身的问题，游戏切屏与前台显示更稳固。",
+            "星弧罗盘显示站号：周身星弧罗盘同步显示当前 GPS 检查点序号与距离，跑图一眼对应站号更直观。",
+        ),
+    },
     {
         "version": "v1.1.0",
         "date": "2026-12-10",

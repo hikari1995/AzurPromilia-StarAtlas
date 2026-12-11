@@ -57,9 +57,12 @@ class _StarCompassSmoother:
                 if current is None or not fade:
                     return None
                 alpha = current.opacity - dt / .35
-                return CompassTarget(current.angle_deg, current.distance_m, current.label, alpha) if alpha > 0 else None
+                return (CompassTarget(current.angle_deg, current.distance_m, current.label, alpha,
+                                      current.waypoint_index)
+                        if alpha > 0 else None)
             if current is None:
-                current = CompassTarget(wanted.angle_deg, wanted.distance_m, wanted.label, 0. if fade else wanted.opacity)
+                current = CompassTarget(wanted.angle_deg, wanted.distance_m, wanted.label,
+                                        0. if fade else wanted.opacity, wanted.waypoint_index)
             da = relative_bearing(wanted.angle_deg, current.angle_deg)
             dd = wanted.distance_m - current.distance_m
             angle = wanted.angle_deg if abs(da) <= .08 else relative_bearing(current.angle_deg + da * weight, 0.)
@@ -67,7 +70,7 @@ class _StarCompassSmoother:
             alpha = wanted.opacity
             if fade:
                 alpha = min(current.opacity + dt / .18, max(current.opacity - dt / .35, alpha))
-            return CompassTarget(angle, distance, wanted.label, alpha)
+            return CompassTarget(angle, distance, wanted.label, alpha, wanted.waypoint_index)
 
         gps = follow(self.state.gps, goal.gps, False)
         kibo = follow(self.state.kibo, goal.kibo, True) if goal.radar_locked else None
@@ -207,6 +210,8 @@ def compass_sprites(state: StarCompassState, width: float, height: float) -> Ite
             yield CompassSprite(icon, lx, ly - 9 * unit, 0, target.opacity)
             ly += 16 * unit
         text = f"{target.distance_m:.0f}m"
+        if not special and target.waypoint_index is not None and target.waypoint_index > 0:
+            text = f"#{target.waypoint_index} {text}"
         glyphs = [_glyph(c, font_px, special) for c in text]
         cursor = lx - sum(advance for _, advance in glyphs) / 2
         for img, advance in glyphs:

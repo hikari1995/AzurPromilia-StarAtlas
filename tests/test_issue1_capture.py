@@ -397,20 +397,46 @@ class CapturePrimitiveTests(unittest.TestCase):
         self.assertTrue(ctrl._target_needs_topmost(GAME))
 
         ctrl._win11 = True
-        with patch.object(win32gui, "GetWindowLong", return_value=0), \
-             patch.object(win32gui, "GetWindowRect", return_value=(320, 191, 2240, 1271)), \
-             patch.object(overlay.win32api, "MonitorFromWindow", return_value=1), \
-             patch.object(overlay.win32api, "GetMonitorInfo", return_value={"Monitor": (0, 0, 2560, 1440)}):
+        with patch.object(win32gui, "GetWindowLong", return_value=0):
             self.assertFalse(ctrl._target_needs_topmost(GAME))
-
-        with patch.object(win32gui, "GetWindowLong", return_value=0), \
-             patch.object(win32gui, "GetWindowRect", return_value=(0, 0, 2560, 1440)), \
-             patch.object(overlay.win32api, "MonitorFromWindow", return_value=1), \
-             patch.object(overlay.win32api, "GetMonitorInfo", return_value={"Monitor": (0, 0, 2560, 1440)}):
-            self.assertTrue(ctrl._target_needs_topmost(GAME))
 
         with patch.object(win32gui, "GetWindowLong", return_value=win32con.WS_EX_TOPMOST):
             self.assertTrue(ctrl._target_needs_topmost(GAME))
+
+        with patch.object(win32gui, "GetWindowLong", side_effect=win32gui.error(1400, "GetWindowLong", "invalid")):
+            self.assertTrue(ctrl._target_needs_topmost(GAME))
+
+    def test_place_background_ignores_hidden_helper_and_cross_band_promote_resets_surface(self):
+        flags = win32con.SWP_NOACTIVATE | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+        style = win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE
+        target = win32gui.CreateWindowEx(style, "Static", "Issue1Target", win32con.WS_POPUP,
+                                         -24000, -24000, 600, 400, 0, 0, 0, None)
+        self.addCleanup(win32gui.DestroyWindow, target)
+        helper = win32gui.CreateWindowEx(style, "Static", "HiddenOwnedHelper", win32con.WS_POPUP,
+                                         -24000, -24000, 10, 10, target, 0, 0, None)
+        self.addCleanup(win32gui.DestroyWindow, helper)
+        ov = win32gui.CreateWindowEx(style, "Static", "Issue1Overlay", win32con.WS_POPUP,
+                                     -24000, -24000, 600, 400, 0, 0, 0, None)
+        self.addCleanup(win32gui.DestroyWindow, ov)
+        win32gui.SetWindowPos(target, win32con.HWND_TOP, 0, 0, 0, 0, flags | win32con.SWP_SHOWWINDOW)
+        win32gui.SetWindowPos(ov, win32con.HWND_TOP, 0, 0, 0, 0, flags | win32con.SWP_SHOWWINDOW)
+
+        ctrl = overlay.D3D11FrameLockedOverlay.__new__(overlay.D3D11FrameLockedOverlay)
+        ctrl._hwnd = ov
+        ctrl._u32 = ctypes.WinDLL("user32", use_last_error=True)
+        ctrl._visible = True
+        self.assertTrue(ctrl._place_background_overlay(target))
+        self.assertFalse(ctrl._needs_foreground_raise(target))
+
+        # Visible non-topmost -> topmost promotion hides first and passes SWP_FRAMECHANGED.
+        with patch.object(ctrl._u32, "ShowWindow", wraps=ctrl._u32.ShowWindow) as show_win, \
+             patch.object(ctrl._u32, "SetWindowPos", wraps=ctrl._u32.SetWindowPos) as set_pos:
+            ctrl._set_overlay_visible(True, topmost=True)
+        show_win.assert_called_once()
+        self.assertEqual(show_win.call_args.args[1], d3d.SW_HIDE)
+        self.assertTrue(bool(set_pos.call_args.args[-1] & d3d.SWP_FRAMECHANGED))
+        self.assertTrue(win32gui.IsWindowVisible(ov))
+        self.assertTrue(bool(win32gui.GetWindowLong(ov, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST))
 
     def test_present_returns_signed_hresult(self):
         gpu = d3d.D3D11GpuEngine.__new__(d3d.D3D11GpuEngine)
