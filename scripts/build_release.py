@@ -18,20 +18,37 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from ap_map_overlay.app_meta import APP_NAME, APP_VERSION
 from ap_map_overlay.database import AREA_KEY_TO_ID, BOSS_PORTRAIT_ICONS, FILTER_GROUPS, MapDatabase
+from ap_map_overlay.workshop_client import service_url
 
 RAW = Path("raw_apbm")
 ICONS = RAW / "maps/poi/icons"
 STATIC = Path("ap_map_overlay/static")
+KIBO_PIXELS = STATIC / "assets/kibo_pixels"
 README = "README_发布说明.txt"
 POI_COUNT = 12942
 PRIVATE_DIRS = {"ops_cloudflare", "state", "logs", "design_reference"}
-PRIVATE_MARKERS = ("ops_cloudflare", "admin_key", "private_token_")
+PRIVATE_MARKERS = ("ops_cloudflare", "admin_key", "private_secret_")
 PRIVATE_BYTES = tuple(s.encode(enc) for s in PRIVATE_MARKERS for enc in ("ascii", "utf-16-le", "utf-16-be"))
+
+
+def kibo_pixel_files():
+    folder = ROOT / KIBO_PIXELS
+    manifest_path = folder / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("发布资源缺少奇波像素图鉴 manifest.json")
+    files = {KIBO_PIXELS / p.name for p in folder.glob("*.png") if p.is_file()}
+    catalog = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for entry in catalog.values():
+        if entry.get("is_pixel") and KIBO_PIXELS / entry["file"] not in files:
+            raise ValueError(f"奇波图鉴引用了缺失的像素图：{entry['file']}")
+    return files | {KIBO_PIXELS / "manifest.json"}
 
 
 def manifest():
     files = {STATIC / name for name in ("app.js", "style.css", "index.html", "assets/sifria_bg.jpg",
-                                        "assets/lumi_icon.png", "assets/lumi_icon.ico")}
+                                        "assets/lumi_icon.png", "assets/lumi_icon.ico", "assets/special_kibo_compass.png",
+                                        "assets/rare_kibo_egg_template.png")}
+    files.update(kibo_pixel_files())
     files.update(RAW / "assets" / name for name in ("app.ico", "app.png", "game_boundary.json", "special_kibo_minimap.png"))
     files.add(RAW / "maps/poi/region-exploration-data.js")
     files.add(RAW / "maps/native/tex_minimap_200000.webp")
@@ -61,10 +78,13 @@ def manifest():
             if icon.suffix.lower() in {".png", ".svg"}:
                 icons.add(icon.relative_to(ROOT / ICONS).as_posix())
         files.update(ICONS / icon for icon in icons)
+    # Development worktrees share the read-only raw asset tree via a junction.
+    raw_root = (ROOT / RAW).resolve()
     for path in [*files, Path(README), Path("run_overlay.py")]:
         check_public_name(path)
         source = ROOT / path
-        if not source.resolve().is_relative_to(ROOT) or not source.is_file() or source.stat().st_size == 0:
+        allowed_root = raw_root if path.is_relative_to(RAW) else ROOT
+        if not source.resolve().is_relative_to(allowed_root) or not source.is_file() or source.stat().st_size == 0:
             raise ValueError(f"发布资源缺失或无效：{path}")
     return sorted(files)
 
@@ -120,8 +140,8 @@ def validate_release(dest, files):
     exe = dest / (APP_NAME + ".exe")
     verify_isolation(dest)
     entries = list(dest.rglob("*"))
-    if len(files) != 123:
-        raise ValueError("离线资源应为 123 份")
+    if sum(not path.is_relative_to(KIBO_PIXELS) for path in files) != 125:
+        raise ValueError("基础离线资源应为 125 份")
     for rel in files:
         if (ROOT / rel).read_bytes() != (dest / "_internal" / rel).read_bytes():
             raise ValueError(f"离线资源校验失败：{rel}")
@@ -161,6 +181,17 @@ def validate_release(dest, files):
                 exe_sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
 
 
+def workshop_hook(work):
+    """Inject deployment settings only into this build's temporary hook."""
+    url = service_url(os.environ.get("AP_WORKSHOP_API_URL"), os.environ.get("AP_UPDATE_CHECK_URL"))
+    if not url:
+        return []
+    hook = work / "workshop_runtime.py"
+    hook.write_text(f"from ap_map_overlay import workshop_client\nworkshop_client.WORKSHOP_API_URL = {url!r}\n",
+                    encoding="utf-8")
+    return ["--runtime-hook", str(hook)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=f"构建 {APP_NAME} {APP_VERSION}")
     parser.add_argument("--check", action="store_true")
@@ -193,8 +224,16 @@ def main():
                "--workpath", str(work / "work"), "--specpath", str(work),
                "--distpath", str(stage.parent), "--icon", str(ROOT / STATIC / "assets/lumi_icon.ico"),
                "--collect-submodules", "uvicorn", "--exclude-module", "tests", "--exclude-module", "ops_cloudflare"]
+        cmd += workshop_hook(work)
+        # Stage explicit manifest assets under work/datas so PyInstaller receives a few
+        # directory --add-data arguments instead of exceeding Windows' 32 KB command-line limit.
+        staged_datas = work / "datas"
         for rel in files:
-            cmd += ["--add-data", f"{ROOT / rel};{rel.parent.as_posix()}"]
+            dst = staged_datas / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+        for top in sorted({rel.parts[0] for rel in files}):
+            cmd += ["--add-data", f"{staged_datas / top};{top}"]
         subprocess.run([*cmd, str(ROOT / "run_overlay.py")], cwd=ROOT, check=True,
                        env={**os.environ, "PYINSTALLER_CONFIG_DIR": str(work / "cache")})
         shutil.copy2(ROOT / README, stage / README)

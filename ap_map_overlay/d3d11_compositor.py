@@ -2,9 +2,8 @@
 Frame-Locked GPU Single-SwapChain Compositor (`v4.0-d3d11-gpu-framelocked`).
 
 Why this achieves true 0.0000 px drag/zoom lag ("native among natives"):
-1. Zero two-window desync: While Big Map ('M') is open and active in foreground, `IDXGIOutputDuplication`
-   grabs Moonlight's `ID3D11Texture2D` directly inside RTX 3080 VRAM (with our own overlay excluded via
-   `WDA_EXCLUDEFROMCAPTURE = 0x11`, zero yellow border, zero recursion).
+1. Window WGC (Win11) or foreground desktop duplication (Win10) supplies the game texture.
+   The Win10 desktop path excludes the overlay once using WDA_EXCLUDEFROMCAPTURE.
 2. An HLSL `ps_5_0` shader downsamples `2560x1440 -> 640x360` anti-aliased green channel on the GPU in ~0.06ms,
    reading back only 225 KB instead of 14.75 MB so the exact 3-DOF pose `(left, top, scale)` of THAT EXACT GPU
    TEXTURE is solved in ~2.2ms.
@@ -28,6 +27,25 @@ import uuid
 from typing import Any
 
 import numpy as np
+import win32gui
+
+
+def current_client(hwnd: int, rect: tuple[int, int, int, int], overlay_hwnd: int = 0,
+                   *, require_foreground: bool = True) -> bool:
+    """Recheck client geometry after capture. Desktop frames also require foreground ownership."""
+    try:
+        if (not hwnd or not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd)
+                or win32gui.IsIconic(hwnd)):
+            return False
+        if require_foreground:
+            foreground = win32gui.GetForegroundWindow()
+            if foreground != hwnd and not (overlay_hwnd and foreground == overlay_hwnd):
+                return False
+        left, top, right, bottom = win32gui.GetClientRect(hwnd)
+        x, y = win32gui.ClientToScreen(hwnd, (left, top))
+        return (x, y, right - left, bottom - top) == rect
+    except Exception:
+        return False
 
 # -----------------------------------------------------------------------------
 # Win32 / DXGI / D3D11 / DirectComposition Constants & C Structs
@@ -372,6 +390,7 @@ float PS_Downsample4x(FSOut i) : SV_TARGET {
 // - mode 0: Premultiplied RGBA sprite / Boss portrait / 8-dir halo text from VRAM Atlas
 // - mode 1: SDF anti-aliased dual-stroke route segment (oriented quad from p0 -> p1)
 // - mode 2: SDF anti-aliased route arrowhead triangle
+// - mode 3: centered atlas sprite, clockwise rotation in meta.w (radians)
 struct InstIn {
     float4 geom   : TEXCOORD0; // mode 0: (x, y, w, h); mode 1,2: (x0, y0, x1, y1)
     float4 uv_col : TEXCOORD1; // mode 0: (u0, v0, u1, v1) px; mode 1,2: (r, g, b, half_width_px)
@@ -392,9 +411,14 @@ InstOut VS_Instanced(InstIn inst, uint vid : SV_VertexID) {
     float mode = inst.meta.z;
     float2 scr = float2(0.0, 0.0);
 
-    if (mode < 0.5) {
-        // Axis-aligned pixel-snapped sprite quad
+    if (mode < 0.5 || mode > 2.5) {
         scr = inst.geom.xy + corner * inst.geom.zw;
+        if (mode > 2.5) {
+            float s, c;
+            sincos(inst.meta.w, s, c);
+            float2 d = (corner - 0.5) * inst.geom.zw;
+            scr = inst.geom.xy + float2(c * d.x - s * d.y, s * d.x + c * d.y);
+        }
         o.uv = lerp(inst.uv_col.xy, inst.uv_col.zw, corner) * uInvAtlasSize;
         o.col = float4(1.0, 1.0, 1.0, 1.0);
         o.local = corner;
@@ -466,7 +490,7 @@ float4 PS_Instanced(InstOut i) : SV_TARGET {
     float opacity = i.meta.x;
     float mode = i.meta.z;
 
-    if (mode < 0.5) {
+    if (mode < 0.5 || mode > 2.5) {
         float4 c = uAtlasTex.Sample(uLinearSampler, i.uv);
         return c * opacity; // Atlas is already premultiplied BGRA!
     }
@@ -658,6 +682,7 @@ class WgcWindowCapturer:
         )
         if hr1 < 0 or hr2 < 0 or not self.interop.value or not self.pool_stat.value:
             self.available = False
+            self.last_hr = hr1 if hr1 < 0 else hr2
             return
 
         create_d3d_fn = self.gpu._d3d11.CreateDirect3D11DeviceFromDXGIDevice
@@ -666,6 +691,7 @@ class WgcWindowCapturer:
         hr3 = int(create_d3d_fn(self.gpu.dxgi_dev, ctypes.byref(self.insp_dev)))
         if hr3 < 0 or not self.insp_dev.value:
             self.available = False
+            self.last_hr = hr3
             return
 
         hr4 = int(
@@ -673,6 +699,7 @@ class WgcWindowCapturer:
                 self.insp_dev, ctypes.byref(IID_IDirect3DDevice), ctypes.byref(self.winrt_dev)
             )
         )
+        self.last_hr = hr4
         self.available = hr4 >= 0 and bool(self.winrt_dev.value)
 
     def stop_session(self) -> None:
@@ -681,6 +708,7 @@ class WgcWindowCapturer:
         _com_release(self.item)
         self.target_hwnd = 0
         self.pool_size = (0, 0)
+        self.borderless = False
 
     def close(self) -> None:
         self.stop_session()
@@ -716,12 +744,14 @@ class WgcWindowCapturer:
             self.pool_stat, 6, ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_void_p)
         )
         hr_p = int(CreateFreeThreaded(self.pool_stat, self.winrt_dev, DXGI_FORMAT_B8G8R8A8_UNORM, 2, sz_u64.value, ctypes.byref(self.pool)))
+        self.last_hr = hr_p
         if hr_p < 0 or not self.pool.value:
             self.stop_session()
             return False
 
         CreateSession = _vfn(self.pool, 10, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
         hr_s = int(CreateSession(self.pool, self.item, ctypes.byref(self.session)))
+        self.last_hr = hr_s
         if hr_s < 0 or not self.session.value:
             self.stop_session()
             return False
@@ -747,6 +777,7 @@ class WgcWindowCapturer:
             self.s3_hr_hex = f"qi={hex(hr_qi3 & 0xFFFFFFFF)}"
 
         hr_start = int(_vfn(self.session, 6, ctypes.c_long)(self.session))
+        self.last_hr = hr_start
         if hr_start < 0:
             self.stop_session()
             return False
@@ -756,7 +787,7 @@ class WgcWindowCapturer:
         return True
 
     def acquire_window_viewport(self, hwnd: int, vp_screen_rect: tuple[int, int, int, int]) -> str:
-        """Drain frame pool to latest GPU texture and copy 16:9 viewport subrect into `gpu.tex_game_vp`.
+        """Drain the frame pool and copy the native client viewport into `gpu.tex_game_vp`.
         Returns: 'new_frame' | 'timeout' | 'unavailable'
         """
         if not self._ensure_session(hwnd):
@@ -767,6 +798,7 @@ class WgcWindowCapturer:
         for _ in range(4):
             cand = ctypes.c_void_p()
             hr = int(TryGetNextFrame(self.pool, ctypes.byref(cand)))
+            self.last_hr = hr
             if hr < 0:
                 _winrt_close_and_release(latest)
                 self.stop_session()
@@ -791,17 +823,22 @@ class WgcWindowCapturer:
                 ch = int((csz.value >> 32) & 0xFFFFFFFF)
                 if cw >= 320 and ch >= 180 and (cw, ch) != self.pool_size:
                     need_recreate_sz = (cw, ch)
+                    # This frame still belongs to the old pool. Recreate after releasing it.
+                    return "timeout"
 
-            if _vfn(latest, 6, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(latest, ctypes.byref(surf)) < 0 or not surf.value:
-                return "timeout"
-            if _vfn(surf, 0, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(
+            self.last_hr = _vfn(latest, 6, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(latest, ctypes.byref(surf))
+            if self.last_hr < 0 or not surf.value:
+                return "unavailable"
+            self.last_hr = _vfn(surf, 0, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(
                 surf, ctypes.byref(IID_IDirect3DDxgiInterfaceAccess), ctypes.byref(acc)
-            ) < 0 or not acc.value:
-                return "timeout"
-            if _vfn(acc, 3, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(
+            )
+            if self.last_hr < 0 or not acc.value:
+                return "unavailable"
+            self.last_hr = _vfn(acc, 3, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(
                 acc, ctypes.byref(IID_ID3D11Texture2D), ctypes.byref(src_tex)
-            ) < 0 or not src_tex.value:
-                return "timeout"
+            )
+            if self.last_hr < 0 or not src_tex.value:
+                return "unavailable"
 
             td_src = D3D11_TEXTURE2D_DESC()
             _vfn(src_tex, 10, None, ctypes.POINTER(D3D11_TEXTURE2D_DESC))(src_tex, ctypes.byref(td_src))
@@ -819,12 +856,9 @@ class WgcWindowCapturer:
             else:
                 ox, oy = 0, 0
 
-            if ox + 64 > tw or oy + 64 > th:
-                ox, oy = 0, 0
-            vw4 = ((min(vw, tw - ox)) // 4) * 4
-            vh4 = ((min(vh, th - oy)) // 4) * 4
-            if vw4 < 320 or vh4 < 180:
-                return "timeout"
+            vw4, vh4 = vw // 4 * 4, vh // 4 * 4
+            if vw4 < 320 or vh4 < 180 or ox + vw4 > tw or oy + vh4 > th:
+                return "unavailable"
 
             self.gpu.ensure_viewport_textures(vw4, vh4)
             box = D3D11_BOX(ox, oy, 0, ox + vw4, oy + vh4, 1)
@@ -839,8 +873,11 @@ class WgcWindowCapturer:
                 nw, nh = need_recreate_sz
                 packed = ctypes.c_uint64(((nh & 0xFFFFFFFF) << 32) | (nw & 0xFFFFFFFF))
                 Recreate = _vfn(self.pool, 6, ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint64)
-                if Recreate(self.pool, self.winrt_dev, DXGI_FORMAT_B8G8R8A8_UNORM, 2, packed.value) >= 0:
+                self.last_hr = Recreate(self.pool, self.winrt_dev, DXGI_FORMAT_B8G8R8A8_UNORM, 2, packed.value)
+                if self.last_hr >= 0:
                     self.pool_size = (nw, nh)
+                else:
+                    self.stop_session()
 
 
 # -----------------------------------------------------------------------------
@@ -851,7 +888,8 @@ class D3D11GpuEngine:
 
     MAX_INSTANCES = 4096
 
-    def __init__(self) -> None:
+    def __init__(self, *, desktop_duplication: bool = True) -> None:
+        self._desktop_duplication_enabled = desktop_duplication
         self._u32 = ctypes.WinDLL("user32", use_last_error=True)
         self._g32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self._dxgi = ctypes.WinDLL("dxgi", use_last_error=True)
@@ -944,7 +982,13 @@ class D3D11GpuEngine:
         self._bind_vtable_methods()
         self._compile_and_init_pipeline()
         self.atlas = GpuSpriteAtlas(self, size=2048)
-        self.wgc = WgcWindowCapturer(self)
+        self._wgc: WgcWindowCapturer | None = None
+
+    @property
+    def wgc(self) -> WgcWindowCapturer:
+        if self._wgc is None:
+            self._wgc = WgcWindowCapturer(self)
+        return self._wgc
 
     def _init_device_and_adapter(self) -> None:
         hr = self._dxgi.CreateDXGIFactory1(ctypes.byref(IID_IDXGIFactory2), ctypes.byref(self.factory))
@@ -1020,11 +1064,12 @@ class D3D11GpuEngine:
         if chosen_out.value:
             rc = chosen_odesc.DesktopCoordinates
             self.output_rect = (int(rc.left), int(rc.top), int(rc.right - rc.left), int(rc.bottom - rc.top))
-            _vfn(chosen_out, 0, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(
-                chosen_out, ctypes.byref(IID_IDXGIOutput1), ctypes.byref(self.output1)
-            )
+            if self._desktop_duplication_enabled:
+                _vfn(chosen_out, 0, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(
+                    chosen_out, ctypes.byref(IID_IDXGIOutput1), ctypes.byref(self.output1)
+                )
+                self._recreate_duplication()
             _com_release(chosen_out)
-            self._recreate_duplication()
 
     def _release_held_dupl_frame(self) -> None:
         if self._dupl_frame_held and self.dupl.value:
@@ -1037,7 +1082,7 @@ class D3D11GpuEngine:
     def _recreate_duplication(self, *, force: bool = False) -> bool:
         self._release_held_dupl_frame()
         _com_release(self.dupl)
-        if not self.output1.value:
+        if not self._desktop_duplication_enabled or not self.output1.value:
             self.dupl_available = False
             return False
         now_m = time.perf_counter()
@@ -1380,7 +1425,7 @@ class D3D11GpuEngine:
         return True
 
     def acquire_duplication_viewport(
-        self, vp_screen_rect: tuple[int, int, int, int], timeout_ms: int = 8
+        self, vp_screen_rect: tuple[int, int, int, int], timeout_ms: int = 8, *, target_hwnd: int = 0
     ) -> str:
         """Grab latest desktop GPU texture inside RTX 3080 VRAM and copy `vp_screen_rect` into `tex_game_vp`.
         - Uses exact COM vtable slot 14 (`IDXGIOutputDuplication::ReleaseFrame`) so frame ownership NEVER leaks;
@@ -1389,6 +1434,8 @@ class D3D11GpuEngine:
         - Recovers seamlessly from transient `DXGI_ERROR_ACCESS_LOST` by returning `'timeout'` instead of flashing!
         Returns: 'new_frame' | 'timeout' | 'unavailable'
         """
+        if target_hwnd and not current_client(target_hwnd, vp_screen_rect, self.hwnd):
+            return "stale"
         if not self.dupl_available or not self.dupl.value:
             if not self._recreate_duplication():
                 return "unavailable"
@@ -1485,6 +1532,8 @@ class D3D11GpuEngine:
                 if hr_q < 0 or not desk_tex.value:
                     return "unavailable"
                 try:
+                    if target_hwnd and not current_client(target_hwnd, vp_screen_rect, self.hwnd):
+                        return "stale"
                     self.ensure_viewport_textures(vw4, vh4)
                     box = D3D11_BOX(src_x0, src_y0, 0, src_x0 + copy_w, src_y0 + copy_h, 1)
                     self._CopySubresourceRegion(
@@ -1786,8 +1835,17 @@ class D3D11GpuEngine:
             self._rebind_backbuffer_rtv()
             if hr >= 0:
                 self._sc_size = (width, height)
+                self.commit_composition()
         except Exception:
             pass
+
+    def commit_composition(self) -> int:
+        if not self.dcomp_dev.value:
+            return 0
+        try:
+            return int(_vfn(self.dcomp_dev, 3, ctypes.c_long)(self.dcomp_dev))
+        except Exception:
+            return -2147467259
 
     def _render_into_rtv(
         self,
@@ -1856,13 +1914,13 @@ class D3D11GpuEngine:
             null_srv = ctypes.c_void_p(0)
             self._PSSetSRV(self.ctx, 1, 1, ctypes.byref(null_srv))
 
-    def present_frame(self, blit_locked_frame: bool, instances: np.ndarray | None) -> None:
+    def present_frame(self, blit_locked_frame: bool, instances: np.ndarray | None) -> int:
         if not self.swapchain.value or not self.rtv_backbuf.value:
-            return
+            return -2147467259  # E_FAIL: no presentation target
         w, h = self._sc_size
         self._render_into_rtv(self.rtv_backbuf, w, h, blit_locked_frame, instances)
         Present = _vfn(self.swapchain, 8, ctypes.c_long, wintypes.UINT, wintypes.UINT)
-        Present(self.swapchain, 0, 0)
+        return int(Present(self.swapchain, 0, 0))
 
     def render_offscreen_bgra(self, width: int, height: int, blit_locked_frame: bool, instances: np.ndarray | None) -> np.ndarray:
         """Render full D3D11 GPU pipeline into an offscreen VRAM target and read back BGRA8 array for visual QA."""
@@ -1898,7 +1956,8 @@ class D3D11GpuEngine:
 
     def close(self) -> None:
         self._release_held_dupl_frame()
-        self.wgc.close()
+        if self._wgc is not None:
+            self._wgc.close()
         self.atlas.close()
         for attr in (
             "rtv_backbuf", "swapchain", "dcomp_visual", "dcomp_target", "dcomp_dev",

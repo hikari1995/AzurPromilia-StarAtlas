@@ -13,12 +13,19 @@
 
     <aside class="control-rail" id="controlRail">
       <header class="rail-header">
-        <h1 class="brand-title">蓝色星原领航台</h1>
+        <h1 class="brand-title" id="railTitle">蓝色星原领航台</h1>
+        <button type="button" class="ws-upload" id="openUpload" aria-controls="uploadForm">+ 上传路线</button>
+      </header>
+      <nav class="rail-tabs" role="tablist" aria-label="星图工具">
+        <button type="button" role="tab" id="tabFilters" data-pane="filters" aria-controls="filterPane" aria-selected="true">点位筛选</button>
+        <button type="button" role="tab" id="tabRoutes" data-pane="routes" aria-controls="gpsPanel" aria-selected="false">我的路线</button>
+        <button type="button" role="tab" id="tabWorkshop" data-pane="workshop" aria-controls="workshopPane" aria-selected="false">创意工坊</button>
+      </nav>
+      <div class="local-context">
         <span class="live-badge idle" id="liveBadge">
           <span class="status-dot"></span>
           <span id="liveModeText">等待《蓝色星原》游戏窗口</span>
         </span>
-      </header>
 
       <div class="telemetry-line">
         <span id="telemetryArea">新芽山谷</span>
@@ -26,7 +33,9 @@
       </div>
 
       <nav class="area-tabs" id="areaTabs" aria-label="地图区域切换"></nav>
+      </div>
 
+      <section id="filterPane" class="filter-pane" role="tabpanel" aria-labelledby="tabFilters">
       <div class="search-wrap">
         <input
           type="text"
@@ -39,7 +48,7 @@
       </div>
 
       <div class="section-head">
-        <span>图层筛选</span>
+        <span>图层筛选 · <span id="activeProfile"></span></span>
         <div>
           <button type="button" class="text-btn" id="btnSelectCore">核心探索</button>
           <span style="color: var(--ink-muted); margin: 0 3px;">/</span>
@@ -48,6 +57,24 @@
       </div>
 
       <div class="filter-grid" id="filterGrid"></div>
+      <button type="button" id="kiboBrowse" class="filter-chip kibo-browse" aria-expanded="false" aria-controls="kiboPanel">
+        <span class="chip-left">
+          <img class="chip-icon" src="/assets/icon/kibo.png" alt="" />
+          <span class="chip-label">按物种显示奇波</span>
+        </span>
+        <span class="kibo-browse-right">
+          <span class="chip-count" id="kiboBrowseCount">未选</span>
+        </span>
+      </button>
+      <section id="kiboPanel" class="kibo-panel" aria-label="奇波物种图鉴" hidden>
+        <div class="kibo-tools">
+          <input id="kiboSearch" type="search" autocomplete="off" aria-label="搜奇波名" placeholder="搜奇波名，如布鲁达、幻蝶…" />
+          <button type="button" id="kiboClear" class="text-btn">清空</button>
+        </div>
+        <div id="kiboElements" class="kibo-elements" role="group" aria-label="按元素筛选"></div>
+        <div id="kiboCards" class="kibo-cards" role="group" aria-label="本区物种"></div>
+        <p id="kiboEmpty" hidden>本区没有匹配的奇波</p>
+      </section>
 
       <div class="toggle-list">
         <label class="switch-row"><span>点位投影总开关</span><input type="checkbox" id="overlay_enabled" /></label>
@@ -75,7 +102,8 @@
         </label>
       </div>
 
-      <section class="gps-box" id="gpsPanel" aria-label="小地图 GPS 领航路线">
+      </section>
+      <section class="gps-box" id="gpsPanel" role="tabpanel" aria-labelledby="tabRoutes" hidden>
         <div class="section-head">
           <span>小地图 GPS 领航</span>
           <span id="gpsStatusText" class="gps-status-meta">未设路线</span>
@@ -88,6 +116,7 @@
         </div>
         <div class="gps-btn-row">
           <button type="button" class="gps-mini-btn primary" id="btnGpsDrawSide">画线</button>
+          <button type="button" class="gps-mini-btn" id="btnGpsSkip" disabled title="跳过当前 GPS 检查点">跳过本站</button>
           <button type="button" class="gps-mini-btn" id="btnGpsRestart" disabled title="回到 #1 起点重新激活本条路线">重跑</button>
           <button type="button" class="gps-mini-btn" id="btnGpsUndo" disabled>退一步</button>
           <button type="button" class="gps-mini-btn" id="btnGpsClear" disabled>删本线</button>
@@ -107,34 +136,76 @@
         </div>
       </section>
 
-      <section class="auto-box" aria-label="小地图自动核销记录">
+      <section class="auto-box" aria-label="小地图与快捷键核销记录">
         <div class="section-head">
-          <span>小地图自动核销流水</span>
+          <span>最近核销</span>
           <span id="autoCountText" style="font-size: 12px; color: var(--accent-mint);">0 项</span>
         </div>
-        <button type="button" class="undo-btn" id="btnUndoAuto" disabled>撤销最近一次自动核销</button>
+        <button type="button" class="undo-btn" id="btnUndoAuto" disabled>撤销最近一次核销</button>
         <div class="auto-feed" id="autoFeed">
           <div class="feed-empty">跑图路过已做奇波解谜（12~28m 无提醒）将自动划掉</div>
         </div>
       </section>
+      <section id="workshopPane" role="tabpanel" aria-labelledby="tabWorkshop" hidden>
+        <div class="ws-search-row">
+          <input type="search" id="wsSearch" placeholder="搜索路线标题、作者或关键词..." aria-label="搜索工坊路线" autocomplete="off" />
+          <select id="wsSort" aria-label="工坊路线排序"><option value="popular">热门</option><option value="latest">最新</option></select>
+        </div>
+        <div class="ws-chips areas" id="wsAreas" role="group" aria-label="筛选工坊区域"></div>
+        <div class="ws-chips" id="wsTags" role="group" aria-label="筛选工坊标签"></div>
+        <div class="ws-results">
+          <div class="ws-feedback" id="wsFeedback" hidden>
+            <div class="ws-status" role="status" id="wsStatus"></div>
+            <button type="button" class="ws-secondary" id="wsRetry" hidden>重试</button>
+          </div>
+          <div id="wsCards"></div>
+          <button type="button" class="ws-secondary" id="wsMore" hidden>查看更多路线</button>
+        </div>
+        <p class="ws-footnote">按需联网 · 每日可上传 20 条，下载不限 · 已启用敏感词与外链拦截</p>
+      </section>
     </aside>
 
-    <div class="top-bar">
-      <button type="button" class="pill-btn gps-pill" id="btnGpsDrawTop">GPS 画线领航</button>
-      <button type="button" class="pill-btn active" id="btnModeAtlas">高清星图全览</button>
-      <button type="button" class="pill-btn" id="btnModeOverlay">桌面投影预览</button>
-      <button type="button" class="pill-btn" id="btnFocusPlayer">定位角色</button>
-      <button type="button" class="pill-btn" id="btnFitMap">复位全图</button>
-      <button type="button" class="pill-btn" id="btnGuideHelp" title="画线与领航用法引导" aria-label="画线与领航用法引导" aria-controls="gpsGuideBanner" aria-expanded="false">?</button>
+    <div class="ws-preview-bar" id="wsPreviewBar" aria-label="工坊路线预览" hidden>
+      <strong id="wsPreviewTitle"></strong>
+      <button type="button" class="pill-btn detect-toggle" aria-pressed="true" aria-controls="mapCanvas">探测范围</button>
+      <button type="button" class="ws-primary" id="wsLoad">一键载入小地图</button>
+      <button type="button" class="ws-close" id="closePreview" aria-label="关闭路线预览">×</button>
     </div>
-    <div class="map-notices">
-      <div class="map-notice" id="gpsGuideBanner" hidden>
-        <span><strong>网页画线更清晰：</strong>1. 左侧筛选点位或单选预设分段 → 2. 点「画线」左键连点（右键撤回）→ 3. 切回游戏，小地图实时领航</span>
-        <button type="button" id="btnDismissGuide">知道了</button>
+    <form id="uploadForm" class="ws-form" role="dialog" aria-labelledby="uploadHeading" novalidate hidden>
+      <div class="ws-form-head">
+        <h2 id="uploadHeading">分享当前路线到工坊</h2>
+        <span id="wsQuota" aria-live="polite"></span>
+        <button type="button" class="ws-close" id="closeUpload" aria-label="关闭上传浮层">×</button>
       </div>
-      <div class="map-notice draw-status" id="gpsDrawStatus" hidden>
-        <span><strong>画线中：</strong>左键地图或图标加站 · 右键撤回上一点 · 画完直接切回游戏看小地图领航</span>
-        <button type="button" id="btnFinishDraw">完成画线</button>
+      <label>路线标题（限 30 字）<input id="wsTitle" name="title" maxlength="30" placeholder="给这条路线取个名字" required /></label>
+      <label>署名昵称（限 16 字）<input id="wsAuthor" name="author" maxlength="16" autocomplete="off" required /></label>
+      <label>简短说明（不含网址／群号，限 100 字）<textarea id="wsSummary" name="summary" maxlength="100" rows="2"></textarea></label>
+      <div class="ws-form-tags"><span>分类标签</span><div class="ws-chips" id="uploadTags" role="group" aria-label="发布分类标签"></div></div>
+      <div class="ws-form-actions">
+        <span id="wsValidation" role="status"></span>
+        <button type="button" class="ws-secondary" id="retryQuota" hidden>重试</button>
+        <button type="submit" class="ws-primary" id="wsPublish" disabled>发布上线</button>
+      </div>
+    </form>
+    <div class="map-tools">
+      <div class="top-bar">
+        <button type="button" class="pill-btn gps-pill" id="btnGpsDrawTop">GPS 画线领航</button>
+        <button type="button" class="pill-btn detect-toggle" aria-pressed="true" aria-controls="mapCanvas">探测范围</button>
+        <button type="button" class="pill-btn active" id="btnModeAtlas">高清星图全览</button>
+        <button type="button" class="pill-btn" id="btnModeOverlay">桌面投影预览</button>
+        <button type="button" class="pill-btn" id="btnFocusPlayer">定位角色</button>
+        <button type="button" class="pill-btn" id="btnFitMap">复位全图</button>
+        <button type="button" class="pill-btn" id="btnGuideHelp" title="画线与领航用法引导" aria-label="画线与领航用法引导" aria-controls="gpsGuideBanner" aria-expanded="false">?</button>
+      </div>
+      <div class="map-notices">
+        <div class="map-notice" id="gpsGuideBanner" hidden>
+          <span><strong>网页画线更清晰：</strong>1. 左侧筛选点位或单选预设分段 → 2. 点「画线」左键连点（右键撤回）→ 3. 切回游戏，小地图实时领航</span>
+          <button type="button" id="btnDismissGuide">知道了</button>
+        </div>
+        <div class="map-notice draw-status" id="gpsDrawStatus" hidden>
+          <span><strong>画线中：</strong>左键地图或图标加站 · 右键撤回上一点 · 画完直接切回游戏看小地图领航</span>
+          <button type="button" id="btnFinishDraw">完成画线</button>
+        </div>
       </div>
     </div>
 
@@ -154,7 +225,7 @@
       </div>
     </div>
 
-    <div class="toast-stack" id="toastStack"></div>
+    <div class="toast-stack" id="toastStack" role="status"></div>
   </main>
 
   <script src="/static/app.js?v=__ASSET_VER__"></script>

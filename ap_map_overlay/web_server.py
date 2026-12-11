@@ -8,10 +8,12 @@ from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from . import workshop_client as workshop
 from .database import FILTER_GROUPS, MapDatabase, RAW_APBM_DIR
 from .gps_router import GpsNavigator
+from .hotkeys import skip_with_toast
 from .vision_engine import VisionEngine
 
 from .app_meta import APP_NAME, APP_VERSION, STATIC_DIR, metadata
@@ -22,7 +24,12 @@ class FilterUpdateReq(BaseModel):
     overlay_enabled: bool | None = None
     overlay_bigmap_enabled: bool | None = None
     overlay_minimap_gps_enabled: bool | None = None
+    minimap_lane_enabled: bool | None = None
+    minimap_lane_opacity: float | None = Field(None, strict=True)
+    star_compass_enabled: bool | None = None
+    special_kibo_radar_enabled: bool | None = None
     active_groups: list[str] | None = None
+    selected_kibo_species: list[str] | None = None
     show_routes: bool | None = None
     hide_done: bool | None = None
     auto_verify_kibo_puzzle: bool | None = None
@@ -80,9 +87,20 @@ def create_web_app(
     gps_nav = gps if gps is not None else (engine.gps if engine.gps is not None else GpsNavigator(db, gps_state_file=None))
     boot_ts = str(int(time.time()))
 
+    @app.exception_handler(workshop.WorkshopError)
+    async def workshop_error(request: Request, exc: workshop.WorkshopError) -> JSONResponse:
+        return JSONResponse({"ok": False, "code": exc.code, "error": str(exc)}, status_code=exc.status)
+
     @app.middleware("http")
     async def no_cache_headers(request: Request, call_next: Any) -> Response:
-        resp: Response = await call_next(request)
+        origin = request.headers.get("origin")
+        if request.url.path.startswith("/api/workshop/") and (
+            request.headers.get("sec-fetch-site") == "cross-site"
+            or (origin and origin != str(request.base_url).rstrip("/"))
+        ):
+            resp = JSONResponse({"ok": False, "error": "请从本地星图打开工坊"}, status_code=403)
+        else:
+            resp = await call_next(request)
         if request.url.path == "/" or request.url.path.startswith(("/static", "/api")):
             resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
             resp.headers["Pragma"] = "no-cache"
@@ -134,6 +152,8 @@ def create_web_app(
 
     @app.get("/api/bootstrap")
     async def api_bootstrap() -> JSONResponse:
+        from .gps_router import _LANE_HALF_M
+
         areas_meta = []
         for aid in (100000, 101000, 200000):
             if aid not in db.areas:
@@ -145,7 +165,7 @@ def create_web_app(
                 "name": a.name,
                 "width": a.projection.width,
                 "height": a.projection.height,
-                "scale_px_per_m": round(a.projection.scale, 6),
+                "scale_px_per_m": a.projection.scale,
                 "has_hd": bool(a.hd_d2_path and a.hd_d2_path.exists()),
                 "subregions": a.subregions,
                 "boundary_z7": a.boundary_z7,
@@ -153,7 +173,12 @@ def create_web_app(
             })
         return JSONResponse({
             "areas": areas_meta,
+            # The base outdoor minimap clips at 85 HUD pixels, each covering 0.58 m.
+            "minimap_detect_radius_m": 85.0 * 0.58,
+            "lane_half_width_m": _LANE_HALF_M,
+            "workshop_rules": {"tags": workshop.TAGS, "fields": workshop.FIELDS, "content": workshop.CONTENT_RULES},
             "filter_groups": FILTER_GROUPS,
+            "kibo_species_by_area": db.kibo_species_by_area,
             "state_version": db.state_version,
             **metadata(),
             "filters": db.get_filter_state(),
@@ -162,6 +187,7 @@ def create_web_app(
 
     @app.get("/api/live")
     async def api_live(area_id: int | None = None, known_version: int = -1) -> JSONResponse:
+        db.poll_daily_reset()
         snap = engine.get_snapshot()
         view_dict = None
         if snap.big_map_view is not None:
@@ -188,13 +214,19 @@ def create_web_app(
         if overlay_ctrl and "get_gps_draw" in overlay_ctrl:
             overlay_gps_draw = bool(overlay_ctrl["get_gps_draw"]())
 
-        cur_ver, pois, _, _ = db.query_visible_pois_indexed(target_aid)
-        unchanged = (known_version == cur_ver)
+        with db.profile_access() as profile_name:
+            cur_ver, pois, _, _ = db.query_visible_pois_indexed(target_aid)
+            unchanged = (known_version == cur_ver)
+            filters = db.get_filter_state()
+            revision = db.profile_revision
+            stats = None if unchanged else db.stats_summary(target_aid)
 
         payload: dict[str, Any] = {
             **metadata(),
-            "filters": db.get_filter_state(),
+            "filters": filters,
             "state_version": cur_ver,
+            "profile_revision": revision,
+            "profile_name": profile_name,
             "unchanged": unchanged,
             "area_id": target_aid,
             "gps": gps_nav.to_api_dict(),
@@ -236,38 +268,84 @@ def create_web_app(
         }
         if not unchanged:
             payload["pois"] = pois
-            payload["stats"] = db.stats_summary(target_aid)
+            payload["stats"] = stats
         return JSONResponse(payload)
 
     @app.get("/api/filters")
     async def api_get_filters() -> JSONResponse:
         return JSONResponse({**metadata(), "filters": db.get_filter_state(), "state_version": db.state_version})
 
+    def check_revision(revision):
+        if revision is not None and revision != db.profile_revision:
+            raise HTTPException(status_code=409, detail="账号已切换，请刷新后重试")
+
+    # Synchronous handlers use FastAPI's thread pool. A slow Worker must never
+    # stall the map's live polling or hold the account lock during network I/O.
+    @app.get("/api/workshop/routes")
+    def workshop_routes(area: str = "all", tag: str = "all", q: str = "", sort: str = "popular",
+                        page: int = 1, limit: int = 20):
+        return workshop.list_routes(db, area, tag, q, sort, page, limit)
+
+    @app.get("/api/workshop/quota")
+    def workshop_quota():
+        return workshop.quota(db)
+
+    @app.post("/api/workshop/routes", status_code=201)
+    def workshop_publish(payload: dict, profile_revision: int | None = None):
+        with db.profile_access():
+            check_revision(profile_revision)
+            snapshot = gps_nav.get_snapshot()
+        return workshop.publish(db, payload, snapshot)
+
+    @app.get("/api/workshop/routes/{route_id}")
+    def workshop_detail(route_id: str):
+        return workshop.fetch_route(db, route_id)
+
+    @app.post("/api/workshop/routes/{route_id}/load")
+    def workshop_load(route_id: str, profile_revision: int | None = None):
+        with db.profile_access():
+            check_revision(profile_revision)
+            revision = db.profile_revision
+        result = workshop.fetch_route(db, route_id, download=True)
+        with db.profile_access():
+            check_revision(revision)
+            snapshot = workshop.activate_route(db, gps_nav, result["route"])
+        return {"ok": True, "downloads": result.get("downloads"), "gps": snapshot.to_api_dict()}
+
     @app.post("/api/filters")
-    async def api_update_filters(req: FilterUpdateReq) -> JSONResponse:
-        db.update_filters(**req.model_dump(exclude_none=True))
-        return JSONResponse({"ok": True, **metadata(), "filters": db.get_filter_state(), "state_version": db.state_version})
+    async def api_update_filters(req: FilterUpdateReq, profile_revision: int | None = None) -> JSONResponse:
+        with db.profile_access():
+            check_revision(profile_revision)
+            try:
+                db.update_filters(**req.model_dump(exclude_none=True))
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            return JSONResponse({"ok": True, **metadata(), "filters": db.get_filter_state(), "state_version": db.state_version})
 
     @app.post("/api/poi/toggle")
-    async def api_toggle_poi(req: PoiToggleReq) -> JSONResponse:
+    async def api_toggle_poi(req: PoiToggleReq, profile_revision: int | None = None) -> JSONResponse:
         if req.poi_id not in db.poi_by_id:
             raise HTTPException(status_code=404, detail="POI not found")
-        if req.done is None:
-            new_state = db.toggle_done(req.poi_id)
-        elif req.done:
-            db.mark_done(req.poi_id, source="manual")
-            new_state = True
-        else:
-            db.unmark_done(req.poi_id)
-            new_state = False
-        return JSONResponse({"ok": True, "poi_id": req.poi_id, "done": new_state, "state_version": db.state_version})
+        with db.profile_access():
+            check_revision(profile_revision)
+            if req.done is None:
+                new_state = db.toggle_done(req.poi_id)
+            elif req.done:
+                db.mark_done(req.poi_id, source="manual")
+                new_state = True
+            else:
+                db.unmark_done(req.poi_id)
+                new_state = False
+            return JSONResponse({"ok": True, "poi_id": req.poi_id, "done": new_state, "state_version": db.state_version})
 
     @app.post("/api/auto/undo")
-    async def api_undo_auto() -> JSONResponse:
-        rec = db.undo_last_auto()
+    async def api_undo_auto(profile_revision: int | None = None) -> JSONResponse:
+        with db.profile_access():
+            check_revision(profile_revision)
+            rec = db.undo_last_auto()
         if rec:
             engine.notify_undo(str(rec.get("poi_id", "")))
-            engine.push_toast("已撤销最近自动核销", f"{rec.get('name', '')} 已恢复为未完成", kind="undo")
+            engine.push_toast("已撤销最近核销", f"{rec.get('name', '')} 已恢复为未完成", kind="undo")
         return JSONResponse({"ok": rec is not None, "restored": rec, "state_version": db.state_version})
 
     @app.post("/api/overlay/toggle_interactive")
@@ -300,6 +378,11 @@ def create_web_app(
             cur_s = gps_nav.get_snapshot()
             engine.push_toast(f"已开启独立新线 · {cur_s.route_name}", "上一条完赛路线已自动保存，可随时切回重跑", kind="gps_step")
         return JSONResponse({"ok": wp is not None, "gps": gps_nav.to_api_dict()})
+
+    @app.post("/api/gps/skip")
+    async def api_gps_skip() -> JSONResponse:
+        state = skip_with_toast(gps_nav, engine)
+        return JSONResponse({"ok": state is not None, "gps": (state or gps_nav.get_snapshot()).to_api_dict()})
 
     @app.post("/api/gps/restart")
     async def api_gps_restart() -> JSONResponse:
@@ -344,11 +427,8 @@ def create_web_app(
 
     @app.post("/api/gps/from_route")
     async def api_gps_from_route(req: GpsPresetReq) -> JSONResponse:
-        routes = db.routes_by_area.get(req.area_id, [])
-        if req.route_index < 0 or req.route_index >= len(routes):
-            raise HTTPException(status_code=404, detail="Preset route not found")
         try:
-            gs = gps_nav.load_from_preset_route(req.area_id, routes[req.route_index], stroke_index=req.stroke_index)
+            gs = gps_nav.load_preset_route(req.area_id, req.route_index, req.stroke_index)
         except IndexError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return JSONResponse({"ok": bool(gs.waypoints), "loaded_count": len(gs.waypoints), "gps": gs.to_api_dict()})

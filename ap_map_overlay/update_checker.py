@@ -14,9 +14,10 @@ from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 from .app_meta import APP_VERSION
 
-UPDATE_CHECK_URL = ""  # Optional: set AP_UPDATE_CHECK_URL env var for custom release checks
+UPDATE_CHECK_URL = ""
 STARTUP_DELAY_MS = 3000
 _MAX_RESPONSE = 64 * 1024
+_MAX_CHANGELOG_CHARS = 2000
 log = logging.getLogger(__name__)
 
 _NUMBER = r"(0|[1-9][0-9]*)"
@@ -52,6 +53,17 @@ class UpdateResult:
     status: str
     version: str = ""
     download_url: str = ""
+    changelog: str = ""
+
+
+def _sanitize_changelog(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(ch for ch in normalized if ch in ("\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127)).strip()
+    if len(cleaned) > _MAX_CHANGELOG_CHARS:
+        return cleaned[: _MAX_CHANGELOG_CHARS - 1].rstrip() + "…"
+    return cleaned
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -74,10 +86,7 @@ def check_for_update(db, *, automatic=False) -> UpdateResult:
     try:
         if not re.fullmatch(r"[0-9a-f]{32}", db.install_id):
             raise ValueError("missing local ID")
-        raw_endpoint = os.environ.get("AP_UPDATE_CHECK_URL", UPDATE_CHECK_URL).strip()
-        if not raw_endpoint:
-            return UpdateResult("disabled")
-        endpoint = _web_url(raw_endpoint)
+        endpoint = _web_url(os.environ.get("AP_UPDATE_CHECK_URL", UPDATE_CHECK_URL))
         query = urlencode({"v": APP_VERSION, "cid": db.install_id})
         url = endpoint._replace(query=query, fragment="").geturl()
         request = Request(url, headers={"User-Agent": f"XingtuDesktop/{APP_VERSION.lstrip('v')}"})
@@ -94,7 +103,8 @@ def check_for_update(db, *, automatic=False) -> UpdateResult:
         if _version_key(latest) > _version_key(APP_VERSION):
             link = release.get("download_url")
             _web_url(link)
-            return UpdateResult("available", "v" + latest.strip().lstrip("vV"), link)
+            changelog = _sanitize_changelog(release.get("changelog"))
+            return UpdateResult("available", "v" + latest.strip().lstrip("vV"), link, changelog)
         return UpdateResult("current", APP_VERSION)
     except (OSError, HTTPException, ValueError, RecursionError) as error:
         if isinstance(error, HTTPError):

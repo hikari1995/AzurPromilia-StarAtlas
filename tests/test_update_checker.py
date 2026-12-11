@@ -19,9 +19,9 @@ from PyQt5.QtGui import QDesktopServices, QFontDatabase
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QAbstractButton, QLabel, QScrollArea, QWidget
 
-from ap_map_overlay import update_checker as updates
+from ap_map_overlay import app_meta, update_checker as updates
 from ap_map_overlay.app_meta import APP_VERSION
-from ap_map_overlay.control_hub_window import ControlHubWindow, PANEL_INSET, PANEL_WIDTH
+from ap_map_overlay.control_hub_window import ControlHubWindow, PANEL_INSET, PANEL_WIDTH, ReleaseNotesDialog
 from ap_map_overlay.database import MapDatabase
 from ap_map_overlay.gps_router import GpsNavigator
 from scripts.build_release import verify_isolation
@@ -76,12 +76,15 @@ class UpdateTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.release.set)
 
-    def reply(self, version, url="https://downloads.example.org/release"):
-        self.server.payload = json.dumps({"ok": True, "latest_version": version, "download_url": url}).encode()
+    def reply(self, version, url="https://downloads.example.org/release", changelog=None):
+        body = {"ok": True, "latest_version": version, "download_url": url}
+        if changelog is not None:
+            body["changelog"] = changelog
+        self.server.payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
 
-    def window(self):
+    def window(self, **kwargs):
         gps = GpsNavigator(self.db, self.root / "gps.json")
-        hub = ControlHubWindow(self.db, None, gps, web_port=self.port, tray_enabled=False)
+        hub = ControlHubWindow(self.db, None, gps, web_port=self.port, tray_enabled=False, **kwargs)
         self.addCleanup(hub.deleteLater)
         self.addCleanup(hub.close)
         hub.show()
@@ -228,7 +231,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_available_highlights_links_and_layout_at_both_sizes(self):
         os.environ["AP_DISABLE_UPDATE_CHECK"] = "0"
-        self.reply("1.10.0")
+        self.reply("1.10.0", changelog="• 新增 <b>星图</b> 测试说明\r\n• 修复切屏问题")
         hub = self.window()
         self.wait_for(lambda: bool(hub.download_url), 5)
         self.assertEqual(hub.update_btn.text(), "发现新版 v1.10.0")
@@ -253,9 +256,154 @@ class UpdateTests(unittest.TestCase):
                             self.assertGreaterEqual(widget.width(), widget.sizeHint().width(), widget.text())
                     bg = target.grab().toImage().pixelColor(6, target.height() // 2)
                     self.assertGreater(bg.red(), bg.blue())
+                    before_calls = opened.call_count
                     target.click()
+                    self.app.processEvents()
+                    # Clicking "发现新版" opens the announcement dialog instead of jumping directly.
+                    self.assertEqual(opened.call_count, before_calls)
+                    dlg = hub.release_dialog
+                    self.assertIsInstance(dlg, ReleaseNotesDialog)
+                    self.assertEqual(dlg.mode, "update_available")
+                    self.assertTrue(dlg.isVisible())
+                    self.assertIn("v1.10.0", dlg.title_label.text())
+                    self.assertEqual(dlg.content_edit.toPlainText(), "• 新增 <b>星图</b> 测试说明\n• 修复切屏问题")
+                    dlg.close_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(opened.call_count, before_calls)
+                    self.assertIsNone(hub.release_dialog)
+                    target.click()
+                    self.app.processEvents()
+                    dlg = hub.release_dialog
+                    dlg.download_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(opened.call_count, before_calls + 1)
                     self.assertEqual(opened.call_args.args[0].toString(), hub.download_url)
+                    self.assertIsNone(hub.release_dialog)
         self.assertEqual(len(self.server.calls), 1)
+
+    def test_changelog_parsing_sanitization_and_truncation(self):
+        self.reply("1.10.0")
+        res_missing = updates.check_for_update(self.db)
+        self.assertEqual((res_missing.status, res_missing.changelog), ("available", ""))
+
+        for bad in (None, 123, ["a"], {"text": "x"}):
+            self.reply("1.10.0", changelog=bad)
+            res_bad = updates.check_for_update(self.db)
+            self.assertEqual((res_bad.status, res_bad.changelog), ("available", ""))
+
+        self.reply("1.10.0", changelog="  第一行\r\n第二行\x00\x07\t含制表符  ")
+        res_clean = updates.check_for_update(self.db)
+        self.assertEqual(res_clean.changelog, "第一行\n第二行\t含制表符")
+
+        long_text = "更新条目" * 1000
+        self.reply("1.10.0", changelog=long_text)
+        res_long = updates.check_for_update(self.db)
+        self.assertEqual(len(res_long.changelog), updates._MAX_CHANGELOG_CHARS)
+        self.assertTrue(res_long.changelog.endswith("…"))
+
+        # Empty server changelog falls back to a concise prompt in the dialog.
+        hub = self.window()
+        hub.update_results.put(res_missing)
+        hub.show_update_result()
+        hub.open_update()
+        self.app.processEvents()
+        self.assertIsNotNone(hub.release_dialog)
+        self.assertIn("前往下载", hub.release_dialog.content_edit.toPlainText())
+        hub.release_dialog.close_btn.click()
+
+    def test_last_seen_version_persistence_and_profile_isolation(self):
+        db = self.db
+        self.assertEqual(db.last_seen_version, "")
+        self.assertTrue(db.should_show_release_notes(APP_VERSION))
+        self.assertNotIn("last_seen_version", db.get_filter_state())
+
+        self.assertTrue(db.mark_release_notes_seen(APP_VERSION))
+        self.assertFalse(db.mark_release_notes_seen(APP_VERSION))
+        self.assertFalse(db.should_show_release_notes(APP_VERSION))
+        self.assertEqual(json.loads(self.state.read_text("utf-8"))["last_seen_version"], APP_VERSION)
+        self.assertEqual(MapDatabase(state_file=self.state).last_seen_version, APP_VERSION)
+
+        # Multi-profile create/switch/rename/delete & export/import never drop or export last_seen_version.
+        default_id = db.active_profile_id
+        alt_id = db.create_profile("小号")
+        self.assertEqual(db.last_seen_version, APP_VERSION)
+        self.assertEqual(json.loads(self.state.read_text("utf-8"))["last_seen_version"], APP_VERSION)
+
+        export_path = self.root / "profile_export.json"
+        db.export_profile_bundle(export_path)
+        exported = json.loads(export_path.read_text("utf-8"))
+        self.assertNotIn("last_seen_version", exported)
+        self.assertNotIn("last_seen_version", exported["settings"])
+        self.assertNotIn("last_seen_version", exported["progress"])
+
+        db.switch_profile(default_id)
+        self.assertEqual(db.last_seen_version, APP_VERSION)
+        db.rename_profile(alt_id, "小号二")
+        imported_id = db.import_profile_bundle(export_path, as_new_profile=True)
+        self.assertEqual(db.last_seen_version, APP_VERSION)
+        self.assertEqual(json.loads(self.state.read_text("utf-8"))["last_seen_version"], APP_VERSION)
+        db.delete_profile(imported_id)
+        db.delete_profile(alt_id)
+        self.assertEqual(MapDatabase(state_file=self.state).last_seen_version, APP_VERSION)
+
+    def test_release_notes_button_and_startup_popup_once(self):
+        versions = [entry["version"] for entry in app_meta.RELEASE_NOTES]
+        self.assertEqual(versions[:2], ["v1.1.0", "v1.0.1"])
+
+        # Automated offscreen test mode does not auto-popup by default.
+        hub_default = self.window()
+        self.assertFalse(hub_default.startup_notes_timer.isActive())
+        self.assertIsNone(hub_default.release_dialog)
+
+        # Explicitly enabling startup popup displays once (non-blocking) and persists last_seen_version.
+        hub1 = self.window(show_startup_notes=True)
+        self.assertTrue(hub1.startup_notes_timer.isActive())
+        hub1.startup_notes_timer.setInterval(20)
+        hub1.startup_notes_timer.start()
+        self.wait_for(lambda: hub1.release_dialog is not None and hub1.release_dialog.isVisible(), 2)
+        dlg = hub1.release_dialog
+        self.assertEqual(dlg.mode, "whats_new")
+        self.assertIn(APP_VERSION, dlg.title_label.text())
+        self.assertIn("Alt+E", dlg.content_edit.toPlainText())
+        self.assertEqual(self.db.last_seen_version, "")
+        dlg.close_btn.click()
+        self.app.processEvents()
+        self.assertEqual(self.db.last_seen_version, APP_VERSION)
+        self.assertEqual(json.loads(self.state.read_text("utf-8"))["last_seen_version"], APP_VERSION)
+
+        # Second launch on the same version does not schedule or show the startup popup again.
+        hub2 = self.window(show_startup_notes=True)
+        self.assertFalse(hub2.startup_notes_timer.isActive())
+        QTest.qWait(80)
+        self.assertIsNone(hub2.release_dialog)
+
+        # Clicking "更新日志" in About tab opens full history anytime.
+        hub2.changelog_btn.click()
+        self.app.processEvents()
+        history = hub2.release_dialog
+        self.assertIsInstance(history, ReleaseNotesDialog)
+        self.assertEqual(history.mode, "history")
+        text = history.content_edit.toPlainText()
+        self.assertIn("v1.1.0", text)
+        self.assertIn("v1.0.1", text)
+        history.reject()
+        self.app.processEvents()
+        self.assertIsNone(hub2.release_dialog)
+
+        # Dismissing via Esc/reject also marks version seen.
+        fresh_state = self.root / "state" / "fresh.json"
+        fresh_db = MapDatabase(state_file=fresh_state)
+        gps = GpsNavigator(fresh_db, self.root / "fresh_gps.json")
+        hub3 = ControlHubWindow(fresh_db, None, gps, web_port=self.port, tray_enabled=False, show_startup_notes=True)
+        self.addCleanup(hub3.deleteLater)
+        self.addCleanup(hub3.close)
+        hub3.show()
+        hub3.startup_notes_timer.setInterval(20)
+        hub3.startup_notes_timer.start()
+        self.wait_for(lambda: hub3.release_dialog is not None and hub3.release_dialog.isVisible(), 2)
+        hub3.release_dialog.reject()
+        self.app.processEvents()
+        self.assertEqual(fresh_db.last_seen_version, APP_VERSION)
 
     def test_late_result_after_opt_out_is_discarded(self):
         hub = self.window()
@@ -270,7 +418,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(hub.update_btn.text(), "检查更新")
 
     def test_private_release_paths_and_encoded_markers(self):
-        for name in ("ops_cloudflare", "state", "logs", "design_reference", "ADMIN_KEY.txt", "private_token_test"):
+        for name in ("ops_cloudflare", "state", "logs", "design_reference", "ADMIN_KEY.txt", "private_secret_test"):
             with tempfile.TemporaryDirectory(dir=self.root) as dest:
                 (Path(dest) / name).mkdir()
                 with self.assertRaisesRegex(ValueError, "私密路径"):
@@ -278,6 +426,6 @@ class UpdateTests(unittest.TestCase):
         for enc in ("ascii", "utf-16-le", "utf-16-be"):
             with tempfile.TemporaryDirectory(dir=self.root) as dest:
                 with zipfile.ZipFile(Path(dest) / "example.zip", "w", zipfile.ZIP_DEFLATED) as archive:
-                    archive.writestr("example.bin", "private_token_test".encode(enc))
+                    archive.writestr("example.bin", "private_secret_test".encode(enc))
                 with self.assertRaisesRegex(ValueError, "私密标记"):
                     verify_isolation(Path(dest))

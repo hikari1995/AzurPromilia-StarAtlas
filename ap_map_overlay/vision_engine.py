@@ -17,17 +17,19 @@ import math
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
 import win32gui
+import win32process
 import win32ui
 
 from . import diagnostics
 from .database import AreaAtlas, MapDatabase, PoiEntry, RAW_APBM_DIR
-from .app_meta import OVERLAY_TITLE
+from .app_meta import APP_NAME, OVERLAY_TITLE
 from .gps_router import GpsNavigator
+from .star_compass import StarCompass, StarCompassState
 from .raw_input_atw import AsyncTimewarpEngine
 
 log = logging.getLogger(__name__)
@@ -317,6 +319,7 @@ class VisionSnapshot:
     big_map_hold_frame: bool = False
     recent_toasts: tuple[dict[str, Any], ...] = ()
     nearby_candidates: tuple[dict[str, Any], ...] = ()
+    star_compass: StarCompassState = StarCompassState()
 
 
 class _OneEuroScalar:
@@ -584,7 +587,10 @@ class DesktopGameWindowCapture:
 
     BROWSER_CLASSES = ("chrome_widgetwin_", "mozillawindowclass", "applicationframewindow")
 
-    def __init__(self) -> None:
+    def __init__(self, db: MapDatabase | None = None) -> None:
+        self.db = db
+        self._binding = None
+        self._manual_hwnd = self._manual_pid = 0
         self._u32 = ctypes.WinDLL("user32", use_last_error=True)
         self._u32.GetDC.argtypes = [wintypes.HWND]
         self._u32.GetDC.restype = wintypes.HDC
@@ -611,8 +617,105 @@ class DesktopGameWindowCapture:
             return 0
         return None
 
+    @staticmethod
+    def _candidate(hwnd, *, include_minimized: bool = False):
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return None
+            minimized = bool(win32gui.IsIconic(hwnd))
+            if minimized and not include_minimized:
+                return None
+            title = win32gui.GetWindowText(hwnd) or ""
+            cls = win32gui.GetClassName(hwnd) or ""
+            if (not title.strip() or not cls or title in (APP_NAME, OVERLAY_TITLE)
+                    or cls.casefold() in {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd",
+                                          "dv2controlhost", "windows.ui.core.corewindow"}
+                    or win32gui.GetWindowLong(hwnd, -20) & 0x20):  # WS_EX_TRANSPARENT
+                return None
+            pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+            if not pid or pid == os.getpid():
+                return None
+            if minimized:
+                rc = win32gui.GetWindowPlacement(hwnd)[4]
+                w, h = rc[2] - rc[0], rc[3] - rc[1]
+            else:
+                x0, y0, x1, y1 = win32gui.GetClientRect(hwnd)
+                w, h = x1 - x0, y1 - y0
+            if w < 640 or h < 360:
+                return None
+            return {"hwnd": int(hwnd), "title": title, "class_name": cls, "pid": pid,
+                    "width": w, "height": h, "minimized": minimized}
+        except Exception:
+            return None  # A top-level window may disappear during enumeration.
+
+    @classmethod
+    def list_candidate_windows(cls, *, include_minimized: bool = False) -> list[dict]:
+        result = []
+        def visit(hwnd, _):
+            item = cls._candidate(hwnd, include_minimized=include_minimized)
+            if item:
+                result.append(item)
+            return True
+        try:
+            win32gui.EnumWindows(visit, None)
+        except Exception:
+            log.debug("窗口枚举中断", exc_info=True)
+        if include_minimized:
+            def _rank(item: dict) -> tuple[int, int]:
+                hay = f"{item['title']} {item['class_name']}".casefold()
+                likely = any(k in hay for k in ("parsec", "moonlight", "sunshine", "蓝色星原", "azur", "云游戏", "chrome", "edge"))
+                return (0 if likely else 1, 1 if item.get("minimized") else 0)
+            result.sort(key=_rank)
+        return result
+
+    @classmethod
+    def capture_foreground_candidate(cls) -> dict | None:
+        try:
+            fg = win32gui.GetForegroundWindow()
+            return cls._candidate(fg, include_minimized=False) if fg else None
+        except Exception:
+            return None
+
+    def _manual_target(self, title, cls, hwnd, now):
+        # The selected HWND wins over lookalikes, even while it is minimized. Only
+        # a fresh session without an HWND may bind by a unique exact title/class.
+        if not self._manual_hwnd:
+            if hwnd:
+                self._manual_hwnd = hwnd
+            else:
+                if now - self._last_enum_mono < .6:
+                    return None
+                self._last_enum_mono = now
+                matches = [w for w in self.list_candidate_windows()
+                           if w["class_name"] == cls and w["title"] == title]
+                if len(matches) != 1:
+                    return None
+                self._manual_hwnd = matches[0]["hwnd"]
+        item = self._candidate(self._manual_hwnd)
+        if (not item or item["class_name"] != cls
+                or (self._manual_pid and item["pid"] != self._manual_pid)
+                or (not self._manual_pid and item["title"] != title)):
+            self.last_hwnd, self.last_title, self.client_rect = 0, "", None
+            return None
+        self._manual_pid = item["pid"]
+        self.last_hwnd, self.last_title = item["hwnd"], item["title"]
+        return self.last_hwnd, self.last_title
+
+    def binding_current(self) -> bool:
+        return self.db is None or self._binding == self.db.capture_binding()
+
     def find_target_window(self) -> tuple[int, str] | None:
         now_mono = time.perf_counter()
+        if self.db is not None:
+            binding = self.db.capture_binding()
+            if self._binding != binding:
+                self._binding = binding
+                self._manual_hwnd = self._manual_pid = self.last_hwnd = 0
+                self.last_title, self.client_rect = "", None
+                self._last_enum_mono, self._letterbox_active = -1.0, False
+            mode, title, cls, hwnd, _ = binding
+            if mode == "manual":
+                return self._manual_target(title, cls, hwnd, now_mono)
         if (
             self.last_hwnd
             and (now_mono - self._last_enum_mono) < 0.60
@@ -676,9 +779,9 @@ class DesktopGameWindowCapture:
             self._u32.ReleaseDC(None, screen_dc)
 
     def capture_viewport(
-        self,
+        self, *, window_only: bool = False,
     ) -> tuple[np.ndarray, tuple[int, int, int, int], int, str, tuple[int, int], float, float, str] | None:
-        """Return (viewport_bgra_or_bgr, screen_rect, hwnd, title, cursor_xy, cap_mono, cap_ms, method) or None."""
+        """Capture the client. Window-only capture uses its own surface at native client geometry."""
         t_start = time.perf_counter()
         found = self.find_target_window()
         if not found:
@@ -699,15 +802,13 @@ class DesktopGameWindowCapture:
             method = "none"
             cap_mono = t_start
 
-            fg = win32gui.GetForegroundWindow()
-            fg_title = (win32gui.GetWindowText(fg) or "") if fg else ""
-            is_foreground = (fg == hwnd) or (fg_title == OVERLAY_TITLE)
-
-            if is_foreground:
-                client_frame = self._grab_via_screen_bitblt(sx, sy, cw, ch)
-                if client_frame is not None:
-                    cap_mono = time.perf_counter()
-                    method = "dib_bitblt"
+            if not window_only:
+                fg = win32gui.GetForegroundWindow()
+                if fg == hwnd or (fg and win32gui.GetWindowText(fg) == OVERLAY_TITLE):
+                    client_frame = self._grab_via_screen_bitblt(sx, sy, cw, ch)
+                    if client_frame is not None:
+                        cap_mono = time.perf_counter()
+                        method = "dib_bitblt"
 
             if client_frame is None:
                 wrect = win32gui.GetWindowRect(hwnd)
@@ -718,18 +819,25 @@ class DesktopGameWindowCapture:
                     ensured_pw = self._dib_pw.ensure(ww, wh)
                     if ensured_pw is not None:
                         pw_dc, pw_arr = ensured_pw
+                        # Some GPU windows report success without painting any pixels.
+                        pw_arr.fill(0)
                         ok = self._u32.PrintWindow(wintypes.HWND(hwnd), pw_dc, 2)
                         if ok:
                             cap_mono = time.perf_counter()
                             crop = pw_arr[off_y : off_y + ch, off_x : off_x + cw]
-                            if crop.size > 0 and float(crop[::16, ::16, 1].std()) > 2.5:
+                            if crop.shape[:2] == (ch, cw) and float(crop[::16, ::16, 1].std()) > 2.5:
                                 client_frame = crop
                                 method = "dib_printwindow"
 
             if client_frame is None or client_frame.size == 0:
                 return None
 
-            vp_frame, (vx, vy, vw, vh) = self._extract_16_9_viewport(client_frame)
+            if not self.binding_current() or win32gui.IsIconic(hwnd) or not win32gui.IsWindowVisible(hwnd):
+                return None
+            if window_only or (self.db and self.db.capture_mode == "manual"):
+                vp_frame, (vx, vy, vw, vh) = client_frame, (0, 0, cw, ch)
+            else:
+                vp_frame, (vx, vy, vw, vh) = self._extract_16_9_viewport(client_frame)
             cap_ms = (time.perf_counter() - t_start) * 1000.0
             return vp_frame, (sx + vx, sy + vy, vw, vh), hwnd, title, cursor_xy, cap_mono, cap_ms, method
         except Exception:
@@ -798,10 +906,15 @@ class VisionEngine:
         (0.18, 0.78), (0.46, 0.78), (0.78, 0.78),
     )
 
-    def __init__(self, db: MapDatabase, gps: GpsNavigator | None = None) -> None:
+    def __init__(self, db: MapDatabase, gps: GpsNavigator | None = None, *,
+                 on_special_kibo: Callable[[], None] | None = None) -> None:
         self.db = db
         self.gps = gps
-        self.capture = DesktopGameWindowCapture()
+        self._compass = StarCompass()
+        self._compass_received_mono = time.perf_counter()
+        self._on_special_kibo = on_special_kibo
+        self.capture = DesktopGameWindowCapture(db)
+        self._profile_revision = db.profile_revision
         self.atw = AsyncTimewarpEngine()
         self._lock = threading.RLock()
         self._frame_seq: int = 0
@@ -928,9 +1041,18 @@ class VisionEngine:
                 matcher.train()
                 self._atlas_sift[aid] = (pts_native, matcher)
 
+    def _sync_profile(self) -> None:
+        if self._profile_revision != self.db.profile_revision:
+            self._obs_state.clear()
+            self._undo_suppressed_pois.clear()
+            self._last_ver_pos = None
+            self._toasts.clear()
+            self._profile_revision = self.db.profile_revision
+
     def notify_undo(self, poi_id: str) -> None:
         """Suppress immediate re-verification of an undone POI until the player leaves its minimap radius."""
         with self._lock:
+            self._sync_profile()
             if poi_id:
                 self._undo_suppressed_pois.add(poi_id)
                 self._obs_state.pop(poi_id, None)
@@ -945,15 +1067,56 @@ class VisionEngine:
     def stop(self) -> None:
         self._running = False
 
+    def _configure_compass(self, snap: VisionSnapshot) -> bool:
+        return self._compass.configure(snap, self.db.overlay_enabled and self.db.star_compass_enabled,
+                                       self.db.special_kibo_radar_enabled, self.db.profile_revision,
+                                       self.db.compass_revision)
+
+    def _observe_compass(self, source: np.ndarray, now: float) -> None:
+        # Called once under the frame/profile locks, never by a paint or a poll.
+        snap = self._snapshot
+        if not self._configure_compass(snap):
+            return
+        radar = self.db.special_kibo_radar_enabled
+        recent_fix = self._compass.radar.has_recent_fix(snap, now)
+        gps_active = self.gps and self.db.overlay_minimap_gps_enabled and self.gps.get_snapshot().active
+        disk = None
+        if recent_fix or gps_active:
+            cx, cy, unit = snap.minimap_cx, snap.minimap_cy, snap.minimap_ui_scale
+            r = 92 * unit
+            h, w = source.shape[:2]
+            # A truncated GPU ROI cannot be stretched into a valid circular minimap.
+            if r > 0 and 0 <= round(cx-r) < round(cx+r) <= w and 0 <= round(cy-r) < round(cy+r) <= h:
+                disk = self._extract_minimap_full_246(source, mm_geom=(cx, cy, unit))
+        edge = self._compass.observe(snap, disk, now, radar_enabled=radar)
+        self._compass_received_mono = time.perf_counter()
+        if edge and self._on_special_kibo is not None:
+            self._on_special_kibo()
+
     def get_snapshot(self) -> VisionSnapshot:
         with self._lock:
+            self._sync_profile()
             now = time.time()
             active_toasts = [dict(t) for t in self._toasts if now - t["ts"] <= 4.5]
             self._toasts = active_toasts
-            return replace(self._snapshot, recent_toasts=tuple(active_toasts))
+            snap = self._snapshot
+            compass = StarCompassState()
+            if snap.mode == "overworld":
+                with self.db.profile_access():
+                    if self._configure_compass(snap):
+                        target = (self.gps.get_snapshot().target
+                                  if self.gps is not None and self.db.overlay_minimap_gps_enabled else None)
+                        # Age the last captured observation even when WGC/DXGI times out.
+                        elapsed = time.perf_counter() - self._compass_received_mono
+                        compass = self._compass.snapshot(snap, target, self.db.areas[snap.active_area_id].projection.scale,
+                                                         now=self._compass.last_observation + elapsed)
+            elif self._compass.context is not None:
+                self._compass.reset()
+            return replace(snap, recent_toasts=tuple(active_toasts), star_compass=compass)
 
     def push_toast(self, title: str, detail: str, kind: str = "auto_done") -> None:
         with self._lock:
+            self._sync_profile()
             now = time.time()
             self._toasts.append({
                 "id": f"{now:.3f}_{len(self._toasts)}",
@@ -990,6 +1153,11 @@ class VisionEngine:
             if not self._snapshot.window_found and self._snapshot.mode == "idle":
                 return
             self._reset_bigmap_state()
+            self._compass.reset()
+            self._obs_state.clear()
+            self._last_ver_pos = self._last_bigmap_hint = self._cold_candidate = None
+            self._mm_last_fix_mono = 0.0
+            self._mm_area_id = self._mm_geom_hint = None
             self._frame_seq += 1
             self._snapshot = VisionSnapshot(frame_id=self._frame_seq, timestamp=time.time())
         self._report_frame(self._snapshot)
@@ -1030,20 +1198,27 @@ class VisionEngine:
         next_deadline = time.perf_counter()
         while self._running:
             t0 = time.perf_counter()
+            self.db.poll_daily_reset()
             try:
                 cap = self.capture.capture_viewport() if self.db.overlay_enabled else None
+                if cap is None:
+                    # PrintWindow can produce no pixels for a still-bound background window.
+                    target = self.capture.find_target_window() if self.db.overlay_enabled else None
+                    if target is None or target[0] != self._snapshot.window_hwnd:
+                        self.set_capture_idle()
             except Exception as error:
                 self._report_error("窗口捕获", error)
                 cap = None
 
             if cap is None:
-                self.set_capture_idle()
                 time.sleep(0.30)
                 next_deadline = time.perf_counter()
                 continue
 
             vp_frame, screen_rect, hwnd, title, cursor_xy, cap_mono, cap_ms, cap_method = cap
-            prev_snap = self._snapshot
+            if self._snapshot.window_hwnd and self._snapshot.window_hwnd != hwnd:
+                self.set_capture_idle()
+            prev_snap = self.get_snapshot()
             try:
                 new_snap = self.process_frame(
                     vp_frame,
@@ -1101,6 +1276,7 @@ class VisionEngine:
         if curr.mode == "overworld":
             return (
                 prev.player_known != curr.player_known
+                or prev.star_compass != curr.star_compass
                 or abs(prev.player_wx - curr.player_wx) > 0.15
                 or abs(prev.player_wz - curr.player_wz) > 0.15
             )
@@ -1175,7 +1351,7 @@ class VisionEngine:
             nearby_debug: list[dict[str, Any]] = []
             track_ms = (time.perf_counter() - t_track0) * 1000.0
             fixed_pos: tuple[int, float, float] | None = None
-            with self._lock:
+            with self._lock, self.db.profile_access():
                 prev = self._snapshot
                 self._frame_seq += 1
                 if pos_res is not None:
@@ -1285,6 +1461,7 @@ class VisionEngine:
                             minimap_ui_scale=round(mm_u, 4),
                             big_map_view=None,
                         )
+                self._observe_compass(mm_bgra, mono_now)
             if fixed_pos is not None:
                 self._advance_gps_and_emit_toast(fixed_pos[0], fixed_pos[1], fixed_pos[2])
             return self._report_frame(self.get_snapshot(), sub_gray, mm_bgra)
@@ -1429,7 +1606,7 @@ class VisionEngine:
             pos_res = self._track_overworld_minimap(frame_bgr, mono_now=mono_now, mm_geom=(mm_cx, mm_cy, mm_u))
             nearby_debug: list[dict[str, Any]] = []
             fixed_pos_cpu: tuple[int, float, float] | None = None
-            with self._lock:
+            with self._lock, self.db.profile_access():
                 prev = self._snapshot
                 self._frame_seq += 1
                 if pos_res is not None:
@@ -1527,6 +1704,7 @@ class VisionEngine:
                             minimap_ui_scale=round(mm_u, 4),
                             big_map_view=None,
                         )
+                self._observe_compass(frame_bgr, mono_now)
             if fixed_pos_cpu is not None:
                 self._advance_gps_and_emit_toast(fixed_pos_cpu[0], fixed_pos_cpu[1], fixed_pos_cpu[2])
             return self._report_frame(self.get_snapshot(), frame_bgr, frame_bgr)
@@ -2793,6 +2971,7 @@ class VisionEngine:
         probes: dict[str, np.ndarray] | None = None,
         mm_geom: tuple[float, float, float] | None = None,
     ) -> list[dict[str, Any]]:
+        self._sync_profile()
         if loc_score < 0.43:
             self._obs_state.clear()
             self._last_ver_pos = None
@@ -2920,7 +3099,7 @@ class VisionEngine:
                                 zone_state = "auto_marked_done_on_spot"
                                 self.push_toast(
                                     f"已自动核销{poi.name}",
-                                    f"脚下 {dist_m:.1f}m 停步确认已拿空（若在高低层按 Ctrl+Alt+Z 撤销）",
+                                    f"脚下 {dist_m:.1f}m 停步确认已拿空（若在高低层按 {self.db.hotkey_undo_mark} 撤销）",
                                     kind="auto_done",
                                 )
                 else:
@@ -2963,7 +3142,7 @@ class VisionEngine:
                                 zone_state = "auto_marked_done_checkmark"
                                 self.push_toast(
                                     f"识别到小地图 ✓ 已完成{poi.category_label}",
-                                    f"{poi.name}（{dist_m:.0f}m 处检测到完成对勾 · Ctrl+Alt+Z 可撤销）",
+                                    f"{poi.name}（{dist_m:.0f}m 处检测到完成对勾 · {self.db.hotkey_undo_mark} 可撤销）",
                                     kind="auto_done",
                                 )
                 elif verdict == "active_icon":
@@ -2999,7 +3178,7 @@ class VisionEngine:
                                     zone_state = "auto_marked_done_quiet"
                                     self.push_toast(
                                         f"已自动核销{poi.category_label}",
-                                        f"{poi.name}（{dist_m:.0f}m 路过小地图无反应 · Ctrl+Alt+Z 可撤销）",
+                                        f"{poi.name}（{dist_m:.0f}m 路过小地图无反应 · {self.db.hotkey_undo_mark} 可撤销）",
                                         kind="auto_done",
                                     )
                     else:

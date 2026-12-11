@@ -29,6 +29,15 @@ def bind_local(port):
         raise
 
 
+def play_kibo_chime():
+    import winsound
+    try:
+        winsound.PlaySound("SystemNotification", winsound.SND_ALIAS | winsound.SND_ASYNC
+                           | winsound.SND_NODEFAULT | winsound.SND_NOSTOP)
+    except RuntimeError:
+        pass  # The user may have disabled system sounds or another sound is playing.
+
+
 def register_hotkeys(app, overlay):
     from PyQt5.QtCore import QAbstractNativeEventFilter
     import win32con
@@ -149,7 +158,7 @@ def main(argv=None):
             hub = ControlHubWindow(db, None, gps, web_port=args.port, gpu_info=lambda: gpu_status)
             hub.show()
             qt.processEvents()
-        engine = VisionEngine(db, gps=gps)
+        engine = VisionEngine(db, gps=gps, on_special_kibo=play_kibo_chime if qt else None)
         if hub:
             hub.engine = engine
         if qt and not args.no_vision_loop:

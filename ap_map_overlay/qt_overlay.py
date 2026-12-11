@@ -46,7 +46,10 @@ import win32con
 import win32gui
 
 from .database import GROUP_META, MapDatabase, RAW_APBM_DIR
+from .hotkeys import ForegroundHotkeys, run_hotkey
+from .kibo_render import habitat_sprite, place_habitat
 from .raw_input_atw import WM_INPUT
+from .star_compass_render import COMPASS_FRAME_S, _StarCompassSmoother, paint_star_compass
 from .vision_engine import VisionEngine, VisionSnapshot
 
 ICONS_DIR = RAW_APBM_DIR / "maps" / "poi" / "icons"
@@ -54,7 +57,6 @@ APP_ICON_PATH = STATIC_DIR / "assets" / "lumi_icon.png"
 
 HOTKEY_TOGGLE_INTERACTIVE = 9101  # F8
 HOTKEY_TOGGLE_ALT_M = 9102        # Alt+M
-HOTKEY_UNDO_AUTO = 9103           # Ctrl+Alt+Z
 HOTKEY_OPEN_WEB = 9104            # F9
 
 MOD_NOREPEAT = 0x4000
@@ -64,6 +66,7 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 QUICK_BAR_GROUPS = [
     "kibo_puzzle",
     "chest",
+    "daily_chest",
     "astraxiom",
     "wumi",
     "egg",
@@ -119,6 +122,7 @@ class MoonlightTransparentOverlay(QWidget):
         self.exclude_from_capture = True
         self._capture_affinity_ok = False
         self._register_hotkeys_enabled = register_hotkeys
+        self._custom_keys = ForegroundHotkeys()
 
         self._pixmaps: dict[str, QPixmap] = {}
         self._marker_sprites: OrderedDict[tuple[Any, ...], tuple[QPixmap, float, float]] = OrderedDict()
@@ -130,6 +134,7 @@ class MoonlightTransparentOverlay(QWidget):
         self._prev_paint_scale: float = 0.0
 
         self._last_paint_sig: tuple[Any, ...] | None = None
+        self._compass_smoother = _StarCompassSmoother()
         self._toolbar_hitboxes: list[tuple[QRectF, str, str]] = []
         self._rendered_pois: list[tuple[float, float, float, dict[str, Any]]] = []
         self._hovered_poi: dict[str, Any] | None = None
@@ -196,7 +201,7 @@ class MoonlightTransparentOverlay(QWidget):
 
     def closeEvent(self, event: Any) -> None:
         if self._register_hotkeys_enabled:
-            for hk_id in (HOTKEY_TOGGLE_INTERACTIVE, HOTKEY_TOGGLE_ALT_M, HOTKEY_UNDO_AUTO, HOTKEY_OPEN_WEB):
+            for hk_id in (HOTKEY_TOGGLE_INTERACTIVE, HOTKEY_TOGGLE_ALT_M, HOTKEY_OPEN_WEB):
                 try:
                     self._u32.UnregisterHotKey(None, hk_id)
                 except Exception:
@@ -226,7 +231,7 @@ class MoonlightTransparentOverlay(QWidget):
         self._act_inter.triggered.connect(lambda: self.set_interactive(None))
         menu.addAction(self._act_inter)
 
-        act_undo = QAction("撤销最近自动核销 (Ctrl+Alt+Z)", self)
+        act_undo = QAction("撤销最近核销", self)
         act_undo.triggered.connect(self.undo_last_auto)
         menu.addAction(act_undo)
 
@@ -251,16 +256,11 @@ class MoonlightTransparentOverlay(QWidget):
     def _register_hotkeys(self) -> None:
         self._u32.RegisterHotKey(None, HOTKEY_TOGGLE_INTERACTIVE, MOD_NOREPEAT, win32con.VK_F8)
         self._u32.RegisterHotKey(None, HOTKEY_TOGGLE_ALT_M, win32con.MOD_ALT | MOD_NOREPEAT, ord("M"))
-        self._u32.RegisterHotKey(
-            None, HOTKEY_UNDO_AUTO, win32con.MOD_CONTROL | win32con.MOD_ALT | MOD_NOREPEAT, ord("Z")
-        )
         self._u32.RegisterHotKey(None, HOTKEY_OPEN_WEB, MOD_NOREPEAT, win32con.VK_F9)
 
     def _on_global_hotkey(self, hk_id: int) -> None:
         if hk_id in (HOTKEY_TOGGLE_INTERACTIVE, HOTKEY_TOGGLE_ALT_M):
             self.set_interactive(None)
-        elif hk_id == HOTKEY_UNDO_AUTO:
-            self.undo_last_auto()
         elif hk_id == HOTKEY_OPEN_WEB:
             self.open_companion_web()
 
@@ -268,12 +268,10 @@ class MoonlightTransparentOverlay(QWidget):
         webbrowser.open(f"http://127.0.0.1:{self.web_port}/")
 
     def undo_last_auto(self) -> None:
-        rec = self.db.undo_last_auto()
-        if rec:
-            self.engine.notify_undo(str(rec.get("poi_id", "")))
-            self.engine.push_toast("已撤销最近自动核销", f"{rec.get('name', '')} 已恢复为未完成", kind="undo")
-        else:
-            self.engine.push_toast("暂无可撤销记录", "当前没有待撤销的小地图自动核销项", kind="undo")
+        try:
+            run_hotkey("hotkey_undo_mark", self.db, self.engine, self.engine.gps)
+        except OSError:
+            self.engine.push_toast("撤销失败", "无法保存进度", kind="info")
 
     def request_set_interactive(self, desired: bool | None = None) -> bool:
         """Thread-safe entrypoint callable from Uvicorn/FastAPI worker threads via Qt queued signal."""
@@ -670,6 +668,12 @@ class MoonlightTransparentOverlay(QWidget):
     # -------------------------------------------------------------------------
     def _tick(self) -> None:
         snap = self.engine.get_snapshot()
+        compass = self._compass_smoother.sample(snap, self.db, time.perf_counter())
+        if (self._register_hotkeys_enabled and snap.window_found and self.db.overlay_enabled
+                and win32gui.GetForegroundWindow() in (snap.window_hwnd, int(self.winId()))):
+            self._custom_keys.dispatch(self.db, self.engine, self.engine.gps, self._u32.GetAsyncKeyState)
+        else:
+            self._custom_keys.held.clear()
         self._in_big_map = (snap.mode == "big_map" and snap.big_map_view is not None)
         if not snap.window_found:
             if self.interactive:
@@ -685,8 +689,10 @@ class MoonlightTransparentOverlay(QWidget):
         if self.interactive and snap.mode != "big_map":
             self.set_interactive(False, silent=True)
 
-        # 165 Hz (5ms) high-refresh pacing while Big Map is open; gentle 60ms in overworld
+        # Vision signals wake a settled compass. Only a transition needs a fast timer.
         want_interval = 5 if snap.mode == "big_map" else 60
+        if self._compass_smoother.moving:
+            want_interval = round(1000 * COMPASS_FRAME_S)
         if self._timer.interval() != want_interval:
             self._timer.setInterval(want_interval)
 
@@ -729,7 +735,8 @@ class MoonlightTransparentOverlay(QWidget):
         open_age = (time.perf_counter() - snap.big_map_open_mono) if snap.big_map_open_mono > 0 else 99.0
         fade_sig = int(open_age * 15) if (snap.mode == "big_map" and not self.interactive and open_age <= 2.8) else 0
 
-        sig = (snap.mode, bv_sig, self.interactive, self.db.state_version, hov_sig, toast_sig, fade_sig)
+        sig = (snap.mode, bv_sig, self.interactive, self.db.state_version, hov_sig, toast_sig, fade_sig,
+               compass)
         if sig != self._last_paint_sig:
             self._last_paint_sig = sig
             self.update()
@@ -815,6 +822,8 @@ class MoonlightTransparentOverlay(QWidget):
             self._paint_top_capsule_bar(p, snap, w, ui_scale)
         elif snap.mode == "overworld":
             self._paint_overworld_minimal_indicator(p, snap, ui_scale)
+            compass = self._compass_smoother.sample(snap, self.db, time.perf_counter())
+            paint_star_compass(p, compass, w, h)
             if self.interactive:
                 self._paint_top_capsule_bar(p, snap, w, ui_scale)
         elif self.interactive:
@@ -977,7 +986,7 @@ class MoonlightTransparentOverlay(QWidget):
         )
         self._prev_paint_scale = scale
         plan_moat_px = (240.0 * ui_scale) if is_scale_steady else pad_scr
-        plan_key = (aid, self.db.state_version, hov_id, round(ui_scale, 3), round(w), round(h))
+        plan_key = (aid, self.db.state_version, hov_id, round(ui_scale, 3), round(w), round(h), view.right_panel_occluded)
 
         cached_clusters: list[tuple[QPixmap, float, float, float]] | None = None
         cached_singles: list[tuple[QPixmap, float, float, float, float, float, dict[str, Any], QPixmap | None, float, int]] | None = None
@@ -1030,6 +1039,7 @@ class MoonlightTransparentOverlay(QWidget):
                 ny = float(npy_arr[idx_raw])
                 is_priority = (
                     poi["group_id"] == "boss"
+                    or (poi.get("display_species") and (poi["species_filtered"] or inv_scale >= 0.44))
                     or poi["status"] == "verified_undone"
                     or (hov_id is not None and poi["id"] == hov_id)
                 )
@@ -1065,11 +1075,28 @@ class MoonlightTransparentOverlay(QWidget):
             # World-anchored label collision grid so halo labels NEVER flicker on/off during panning!
             occupied_cells: set[tuple[int, int]] = set()
             cell_w, cell_h = max(20, round(28 * ui_scale)), max(14, round(18 * ui_scale))
+            if "capturable_kibo" in self.db.active_groups or has_search:
+                cell_w = cell_h = 8
+            origin_x, origin_y = live_left * inv_scale, live_top * inv_scale
+            bounds = origin_x, origin_y, origin_x + right_limit, origin_y + h
             cached_singles = []
 
             for _, poi, nx, ny in singles_raw:
                 is_hov = (hov_id is not None) and (poi["id"] == hov_id)
                 r_int = hov_r_int if is_hov else base_r_int
+                if poi.get("display_species"):
+                    radius = max(14, round(base_r_int * 1.35))
+                    args = (poi["icon_url"], poi["display_species"], radius, max(11, font_px), poi["status"], is_hov)
+                    key = ("habitat", *args)
+                    if key not in self._marker_sprites:
+                        image, ax, ay = habitat_sprite(*args)
+                        self._lru_put(self._marker_sprites, key, (QPixmap.fromImage(image), ax, ay), 1600)
+                    sprite, ax, ay = self._marker_sprites[key]
+                    dx, dy = place_habitat(occupied_cells, nx * inv_scale, ny * inv_scale,
+                                           sprite.width(), sprite.height(), ax, ay, cell_w, cell_h, bounds)
+                    cached_singles.append((sprite, ax, ay, nx + dx * scale, ny + dy * scale,
+                                           radius, poi, None, 0, 0))
+                    continue
                 hit_r = float(r_int) * (1.25 if poi["group_id"] == "boss" else 1.0)
                 sprite, ax_off, ay_off = self._get_marker_sprite(
                     poi["icon"], poi["group_id"], poi["tier"], poi["status"], r_int, is_hov
@@ -1124,6 +1151,20 @@ class MoonlightTransparentOverlay(QWidget):
                 sy = (avg_ny - live_top) * inv_scale
                 p.drawPixmap(int(round(sx - c_half)), int(round(sy - c_half)), c_pm)
 
+        if "capturable_kibo" in self.db.active_groups or self.db.search_query:
+            for _, _, _, nx, ny, _, poi, _, _, _ in cached_singles:
+                if poi.get("display_species") and (abs(nx - poi["npx"]) > 1 or abs(ny - poi["npy"]) > 1):
+                    ox = (poi["npx"] - live_left) * inv_scale
+                    oy = (poi["npy"] - live_top) * inv_scale
+                    sx_l = (nx - live_left) * inv_scale
+                    sy_l = (ny - live_top) * inv_scale
+                    p.setPen(QPen(QColor(16, 38, 39, 210), 2.4))
+                    p.drawLine(QPointF(ox, oy), QPointF(sx_l, sy_l))
+                    p.setPen(QPen(QColor(173, 227, 207, 225), 1.15))
+                    p.drawLine(QPointF(ox, oy), QPointF(sx_l, sy_l))
+                    p.setPen(QPen(QColor(16, 38, 39, 225), 1.0))
+                    p.setBrush(QColor(200, 243, 225, 240))
+                    p.drawEllipse(QPointF(ox, oy), 2.3, 2.3)
         for sprite, ax_off, ay_off, nx, ny, hit_r, poi, lbl_pm, lbl_half_w, y_pad in cached_singles:
             if nx < min_nx or nx > max_nx or ny < min_ny or ny > max_ny:
                 continue

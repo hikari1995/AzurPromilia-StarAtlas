@@ -1,18 +1,14 @@
-"""165Hz RTX 3080 Direct3D 11 + DirectComposition Frame-Locked GPU Overlay Controller (`v4.0`).
+"""D3D11 map projection from per-window WGC or foreground Win10 DXGI frames.
 
-Runs a dedicated high-priority Win32 + D3D11 + DXGI OutputDuplication thread (zero Python UI thread blocking):
-- Bakes authentic 3-layer Boss medallions, game chest sprites, 8-dir soft halo labels, and glass pills via
-  thread-safe `QImage` rasterization into the `2048x2048` RTX 3080 VRAM `GpuSpriteAtlas` once per unique sprite;
-- Grabs the game's 165Hz GPU texture directly in VRAM (`WDA_EXCLUDEFROMCAPTURE` prevents self-capture),
-  executes 0.5ms HLSL 1/4 anti-aliased downsample, solves the exact 3-DOF pose of THAT frame, and atomically
-  presents `LockedMapTexture + SDF Routes + Instanced Markers` in the SAME D3D11 Flip-Model SwapChain frame!
-- Drops to `(0, 0, 0, 0)` pure transparency in <4ms the instant Big Map closes or user Alt+Tabs away.
+The foreground big map shares a swapchain frame with its markers. A background
+target keeps updating vision while the transparent overlay follows its Z-order.
 """
 
 from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from dataclasses import replace
 import logging
 import math
 from pathlib import Path
@@ -23,10 +19,11 @@ from typing import Any
 import webbrowser
 
 import numpy as np
+import win32api
 import win32con
 import win32gui
 
-from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtCore import QCoreApplication, QPointF, QRectF, Qt, QTimer
 from PyQt5.QtGui import (
     QBrush,
     QColor,
@@ -42,6 +39,7 @@ from PyQt5.QtGui import (
 
 from . import diagnostics
 from .d3d11_compositor import (
+    current_client,
     D3D11GpuEngine,
     GWL_EXSTYLE,
     HWND_TOPMOST,
@@ -51,9 +49,7 @@ from .d3d11_compositor import (
     SWP_NOMOVE,
     SWP_NOSIZE,
     SW_HIDE,
-    SW_SHOWNOACTIVATE,
     WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE,
     WS_EX_LAYERED,
     WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP,
@@ -65,7 +61,11 @@ from .d3d11_compositor import (
 from .app_meta import OVERLAY_TITLE
 from .database import FILTER_GROUPS, GROUP_META, MapDatabase, RAW_APBM_DIR
 from .gps_router import GpsNavigator
+from .hotkeys import ForegroundHotkeys, run_hotkey
+from .kibo_render import habitat_sprite, place_habitat
 from .raw_input_atw import WM_INPUT
+from .star_compass import StarCompassState
+from .star_compass_render import COMPASS_FRAME_S, _StarCompassSmoother, compass_sprites
 from .vision_engine import VisionEngine, VisionSnapshot, detect_minimap_player_heading
 
 ICONS_DIR = RAW_APBM_DIR / "maps" / "poi" / "icons"
@@ -95,6 +95,10 @@ WNDPROC_TYPE = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT
 log = logging.getLogger(__name__)
 
 
+def is_win11_or_newer() -> bool:
+    return sys.getwindowsversion().build >= 22000
+
+
 class WNDCLASSEXW(ctypes.Structure):
     _fields_ = [
         ("cbSize", wintypes.UINT),
@@ -117,6 +121,25 @@ def _hex_to_rgb_float(hex_col: str) -> tuple[float, float, float]:
     if len(s) != 6:
         return (0.90, 0.72, 0.36)
     return (int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0)
+
+
+def _append_disc_sprite(rows, sprite, x, y, cx, cy, radius, clip_x):
+    """Use one atlas quad in the interior. Crop the few rim sprites to exact disc scanlines."""
+    u0, v0, u1, v1, width, height = sprite
+    left, top = x - width * 0.5, y - height * 0.5
+    if math.hypot(abs(x - cx) + width * 0.5, abs(y - cy) + height * 0.5) <= radius:
+        rows.append([left, top, width, height, u0, v0, u1, v1, 1.0, clip_x, 0.0, 0.0])
+        return
+    for row in range(math.ceil(top - 0.5), math.ceil(top + height - 0.5)):
+        dy = row + 0.5 - cy
+        if abs(dy) >= radius:
+            continue
+        span = math.sqrt((radius - dy) * (radius + dy))
+        lo, hi = max(left, cx - span), min(left + width, cx + span)
+        if hi > lo:
+            v = v0 + row - top
+            rows.append([lo, row, hi - lo, 1.0, u0 + lo - left, v, u0 + hi - left, v + 1,
+                         1.0, clip_x, 0.0, 0.0])
 
 
 class GpuSpriteBaker:
@@ -475,6 +498,59 @@ class GpuSpriteBaker:
         u0, v0, u1, v1, uw, uh = self.atlas.ensure_qimage(key, img)
         return (u0, v0, u1, v1, uw, uh, c)
 
+    def get_minimap_marker(self, kind: str, number: int, radius: int):
+        key = (kind, number, radius)
+        if key in self.atlas.entries:
+            return self.atlas.entries[key]
+        half = math.ceil(radius * 1.3) + 1 if kind == "lane_exit_marker" else radius + 2
+        img = QImage(half * 2, half * 2, QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        center = QPointF(half, half)
+        if kind == "lane_exit_marker":
+            halo = QRadialGradient(center, radius * 1.3)
+            halo.setColorAt(0.62, QColor(255, 177, 61, 110))
+            halo.setColorAt(1.0, QColor(255, 177, 61, 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(halo))
+            p.drawEllipse(center, halo.radius(), halo.radius())
+            p.setPen(QPen(QColor(255, 209, 102, 250), max(1.2, radius * 0.18)))
+            p.setBrush(QColor(55, 33, 15, 215))
+            p.drawEllipse(center, radius * 0.9, radius * 0.9)
+            p.setPen(QPen(QColor(245, 185, 88, 225), max(0.85, radius * 0.11)))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(center, radius * 0.55, radius * 0.55)
+            tip = radius * 0.39
+            diamond = QPolygonF([QPointF(half, half - tip), QPointF(half + tip, half),
+                                 QPointF(half, half + tip), QPointF(half - tip, half)])
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 247, 212))
+            p.drawPolygon(diamond)
+        elif kind == "lane_exit_rim":
+            p.setPen(QPen(QColor(61, 35, 14, 235), max(1.0, radius * 0.28)))
+            p.setBrush(QColor(255, 209, 102, 250))
+            p.drawEllipse(center, radius * 0.85, radius * 0.85)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 247, 212))
+            p.drawEllipse(center, radius * 0.35, radius * 0.35)
+        else:
+            ghost = kind == "minimap_ghost"
+            p.setPen(QPen(QColor(178, 221, 214, 134) if ghost else QColor(139, 216, 250, 212),
+                          max(0.85, radius * 0.15)))
+            p.setBrush(QColor(35, 66, 69, 61) if ghost else QColor(21, 62, 83, 143))
+            p.drawEllipse(center, radius, radius)
+            font = QFont("Microsoft YaHei UI")
+            font.setWeight(QFont.DemiBold)
+            digits = str(number)
+            font.setPixelSize(max(6, round(min(1.24, 2.65 / len(digits)) * radius)))
+            p.setFont(font)
+            p.setPen(QColor(215, 239, 233, 183) if ghost else QColor(220, 246, 255, 231))
+            p.drawText(QRectF(img.rect()), Qt.AlignCenter, digits)
+        p.end()
+        return self.atlas.ensure_qimage(key, img)
+
     def get_gps_waypoint_badge(
         self, index_1based: int, state: str, r_int: int
     ) -> tuple[float, float, float, float, int, int, float]:
@@ -576,17 +652,21 @@ class D3D11FrameLockedOverlay:
     ) -> None:
         self.db = db
         self.engine = engine
+        self._compass_smoother = _StarCompassSmoother()
+        self._overworld_base = None
         self.gps = gps if gps is not None else engine.gps
         self.web_port = web_port
         self.allow_capture = bool(allow_capture)
+        self._win11 = is_win11_or_newer()
+        self._window_capture = self._win11 or self.allow_capture
         self.interactive = False
         self.gps_draw_mode = False
         self._want_interactive: bool | None = None
         self._want_gps_draw: bool | None = None
         self._interactive_lock = threading.Lock()
         self._hotkey_last_mono: dict[str, float] = {}
+        self._custom_keys = ForegroundHotkeys()
         self._poll_key_down: dict[int, bool] = {0x75: False, 0x77: False, 0x78: False}
-        self._focus_grace_until: float = 0.0
 
         self._running = False
         self._ready_evt = threading.Event()
@@ -595,14 +675,17 @@ class D3D11FrameLockedOverlay:
         self.gpu_vram_mb: int = 0
         self.gpu_present_ms: float = 0.0
         self.gpu_fps_ema: float = 0.0
+        self._last_present_mono = 0.
         self.wgc_info: dict[str, Any] = {"available": False, "borderless": False, "target_hwnd": 0, "last_hr": 0}
 
         self._hwnd: int = 0
         self._last_target_hwnd: int = 0
-        self._wda_excluded: bool = True
+        self._wda_excluded: bool = False
         self._wda_runtime_switches: int = 0
         self._visible: bool = False
         self._cur_rect: tuple[int, int, int, int] = (0, 0, 1920, 1080)
+        self._last_present_inst: int = 0
+        self._last_present_blit: bool = False
         self._mouse_xy: tuple[float, float] = (-100.0, -100.0)
         self._hovered_poi: dict[str, Any] | None = None
         self._rendered_pois: list[tuple[float, float, float, dict[str, Any]]] = []
@@ -616,6 +699,25 @@ class D3D11FrameLockedOverlay:
 
         self._u32 = ctypes.WinDLL("user32", use_last_error=True)
         self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        try:
+            self._dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+            self._dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            self._dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+        except OSError:
+            self._dwm = None
+        self._u32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        self._u32.SetWindowPos.restype = wintypes.BOOL
+        self._u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        self._u32.ShowWindow.restype = wintypes.BOOL
+        self._u32.SetLayeredWindowAttributes.argtypes = [
+            wintypes.HWND, wintypes.COLORREF, ctypes.c_ubyte, wintypes.DWORD,
+        ]
+        self._u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        self._u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        self._u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
         self._u32.LoadCursorW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
         self._u32.LoadCursorW.restype = wintypes.HANDLE
         self._u32.SetCursor.argtypes = [wintypes.HANDLE]
@@ -636,6 +738,10 @@ class D3D11FrameLockedOverlay:
         self._u32.SetFocus.restype = wintypes.HWND
         self._u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
         self._u32.GetAsyncKeyState.restype = ctypes.c_short
+        self._u32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        self._u32.RegisterHotKey.restype = wintypes.BOOL
+        self._u32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        self._u32.UnregisterHotKey.restype = wintypes.BOOL
         self._k32.GetCurrentThreadId.argtypes = []
         self._k32.GetCurrentThreadId.restype = wintypes.DWORD
 
@@ -656,6 +762,11 @@ class D3D11FrameLockedOverlay:
             self._running = False
             self.init_error = "显卡初始化超时"
             log.error("D3D11 初始化超时")
+        if self.init_error is None and QCoreApplication.instance() is not None:
+            # run_overlay.register_hotkeys installs a second, legacy Ctrl+Alt+Z
+            # on this Qt thread after start() returns. Only ForegroundHotkeys
+            # should own that chord. Release the legacy registration on its thread.
+            QTimer.singleShot(0, lambda: self._u32.UnregisterHotKey(None, 0xA103))
         return self.init_error is None
 
     def stop(self) -> None:
@@ -698,6 +809,8 @@ class D3D11FrameLockedOverlay:
         Works even if another app stole RegisterHotKey or a game hook swallowed WM_HOTKEY;
         260ms debounce in request_set_* guarantees zero double-toggle alongside WM_HOTKEY.
         """
+        self._custom_keys.dispatch(self.db, self.engine, self.gps, self._u32.GetAsyncKeyState,
+                                   self._u32, self._hwnd)
         for vk, action in ((0x75, "gps_draw"), (0x77, "interactive"), (0x78, "web")):
             down = (int(self._u32.GetAsyncKeyState(vk)) & 0x8000) != 0
             was_down = self._poll_key_down.get(vk, False)
@@ -713,13 +826,19 @@ class D3D11FrameLockedOverlay:
                         self._hotkey_last_mono["web"] = now
                         self.open_companion_web()
 
-    def undo_last_auto(self) -> None:
-        rec = self.db.undo_last_auto()
-        if rec:
-            self.engine.notify_undo(str(rec.get("poi_id", "")))
-            self.engine.push_toast("已撤销最近自动核销", f"{rec.get('name', '')} 已恢复为未完成", kind="undo")
-        else:
-            self.engine.push_toast("暂无可撤销记录", "当前会话尚未触发自动核销", kind="info")
+    def undo_last_auto(self, *, from_hotkey: bool = True) -> None:
+        # A message queued by the old Qt registration can outlive focus or a rebind.
+        if from_hotkey and (
+            not self.db.overlay_enabled or self.db.hotkey_undo_mark != "Ctrl+Alt+Z"
+            or self.engine.capture.last_hwnd != self._last_target_hwnd
+            or not self.engine.capture.binding_current()
+            or not current_client(self._last_target_hwnd, self._cur_rect, self._hwnd)
+        ):
+            return
+        try:
+            run_hotkey("hotkey_undo_mark", self.db, self.engine, self.gps)
+        except OSError:
+            self.engine.push_toast("撤销失败", "无法保存进度", kind="info")
         self._ui_dirty = True
 
     def open_companion_web(self) -> None:
@@ -729,6 +848,16 @@ class D3D11FrameLockedOverlay:
     # Native Win32 Window & Input Handling (Click-Through vs F8 Interactive)
     # -------------------------------------------------------------------------
     def _wnd_proc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if msg == win32con.WM_HOTKEY:
+            binding = self._custom_keys.native.get(wparam)
+            if (binding and self.db.overlay_enabled and self._custom_keys.names == self.db.hotkey_bindings()
+                    and binding[1:] == (lparam & 0xFFFF, (lparam >> 16) & 0xFFFF)
+                    and self.engine.capture.last_hwnd == self._last_target_hwnd
+                    and self.engine.capture.binding_current()
+                    and current_client(self._last_target_hwnd, self._cur_rect, self._hwnd)):
+                self._custom_keys.trigger(binding[0], self.db, self.engine, self.gps)
+                self._ui_dirty = True
+            return 0
         if msg == WM_INPUT:
             self.engine.atw.handle_wm_input(int(lparam))
             self._u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -737,6 +866,8 @@ class D3D11FrameLockedOverlay:
         if msg == WM_ERASEBKGND:
             return 1
         any_input = self.interactive or self.gps_draw_mode
+        if any_input and self._u32.GetForegroundWindow() not in (self._hwnd, self._last_target_hwnd):
+            any_input = False
         if msg == WM_NCHITTEST:
             if not any_input:
                 return HTTRANSPARENT
@@ -751,6 +882,8 @@ class D3D11FrameLockedOverlay:
             return 1
         if msg == WM_KEYDOWN and any_input:
             vk = int(wparam) & 0xFF
+            if any(self._u32.GetAsyncKeyState(m) & 0x8000 for m in (0x10, 0x11, 0x12)):
+                return 0
             if vk in (VK_ESCAPE, ord("M")):
                 self.request_set_interactive(False)
                 self.request_set_gps_draw(False)
@@ -779,7 +912,7 @@ class D3D11FrameLockedOverlay:
             my = float(ctypes.c_short((lparam >> 16) & 0xFFFF).value)
             self._handle_left_click(mx, my)
             return 0
-        if msg in (WM_RBUTTONDOWN, WM_RBUTTONDBLCLK) and self.gps_draw_mode:
+        if msg in (WM_RBUTTONDOWN, WM_RBUTTONDBLCLK) and any_input and self.gps_draw_mode:
             self._handle_right_click()
             return 0
         self._u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -829,15 +962,12 @@ class D3D11FrameLockedOverlay:
         if not hwnd:
             raise RuntimeError(f"CreateWindowExW failed: err={ctypes.get_last_error()}")
 
-        # Lock WDA_EXCLUDEFROMCAPTURE ONCE before ShowWindow & before OutputDuplication starts:
-        # NEVER toggle SetWindowDisplayAffinity at runtime (eliminates DXGI_ERROR_ACCESS_LOST ping-pong & DWM flash 100%!)
+        # A separate HWND is already excluded from window capture. On Win10
+        # desktop duplication needs the affinity set once before it starts.
         self._u32.SetLayeredWindowAttributes(wintypes.HWND(hwnd), 0, 255, LWA_ALPHA)
-        if self.allow_capture:
-            ok_wda = False
-        else:
-            ok_wda = bool(self._u32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE))
-        self._wda_excluded = ok_wda
-        self._wda_runtime_switches = 0
+        self._wda_excluded = not self._window_capture and bool(
+            self._u32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE)
+        )
         self.engine.atw.register_hwnd(int(hwnd))
         return int(hwnd)
 
@@ -845,10 +975,10 @@ class D3D11FrameLockedOverlay:
         if not hwnd_to_focus or not win32gui.IsWindow(hwnd_to_focus):
             return
         try:
-            self._u32.ClipCursor(None)
             fg = int(self._u32.GetForegroundWindow() or 0)
-            if fg == hwnd_to_focus:
+            if fg == hwnd_to_focus or fg not in (self._last_target_hwnd, self._hwnd) or not fg:
                 return
+            self._u32.ClipCursor(None)
             fg_tid = int(self._u32.GetWindowThreadProcessId(wintypes.HWND(fg), None)) if fg else 0
             my_tid = int(self._k32.GetCurrentThreadId())
             attached = False
@@ -875,16 +1005,15 @@ class D3D11FrameLockedOverlay:
 
         was_overlay_fg = int(self._u32.GetForegroundWindow() or 0) == self._hwnd
         ex = int(self._u32.GetWindowLongPtrW(wintypes.HWND(self._hwnd), GWL_EXSTYLE))
-        ex |= (WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP)
+        ex |= (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP)
         if passthrough:
             ex |= (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
             self._u32.SetWindowLongPtrW(wintypes.HWND(self._hwnd), GWL_EXSTYLE, ex)
             self._u32.SetWindowPos(
-                wintypes.HWND(self._hwnd), HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                wintypes.HWND(self._hwnd), None, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | win32con.SWP_NOZORDER
             )
             if was_overlay_fg and return_focus_hwnd:
-                self._focus_grace_until = time.perf_counter() + 0.25
                 self._force_focus_window(return_focus_hwnd)
         else:
             # Remove BOTH WS_EX_TRANSPARENT and WS_EX_NOACTIVATE, then take foreground focus so the game
@@ -892,11 +1021,10 @@ class D3D11FrameLockedOverlay:
             ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
             self._u32.SetWindowLongPtrW(wintypes.HWND(self._hwnd), GWL_EXSTYLE, ex)
             self._u32.SetWindowPos(
-                wintypes.HWND(self._hwnd), HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED
+                wintypes.HWND(self._hwnd), None, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | win32con.SWP_NOZORDER
             )
             self._force_focus_window(self._hwnd)
-            self._focus_grace_until = time.perf_counter() + 0.35
             self._u32.ClipCursor(None)
             pt_c = wintypes.POINT()
             if self._u32.GetCursorPos(ctypes.byref(pt_c)):
@@ -967,7 +1095,7 @@ class D3D11FrameLockedOverlay:
                 elif kind == "hide_done":
                     self.db.update_filters(hide_done=not self.db.hide_done)
                 elif kind == "undo":
-                    self.undo_last_auto()
+                    self.undo_last_auto(from_hotkey=False)
                 elif kind == "gps_draw":
                     self.request_set_gps_draw(None)
                 elif kind == "gps_restart":
@@ -1013,14 +1141,16 @@ class D3D11FrameLockedOverlay:
                 bv = snap.big_map_view
                 was_completed = self.gps.get_snapshot().completed
                 npx, npy = bv.viewport_to_native(mx, my)
-                self.gps.add_waypoint_native(
-                    bv.area_id,
-                    npx,
-                    npy,
-                    snap_poi_radius_px=28.0 * bv.scale,
-                    visible_only=True,
-                    fork_if_completed=True,
-                )
+                self._update_hover(mx, my)
+                hit = self._hovered_poi
+                habitat = self.db.poi_by_id.get(hit["id"]) if hit and hit.get("display_species") else None
+                if habitat and habitat.area_id == bv.area_id and not self.db.is_done(habitat.id):
+                    # A decluttered sprite can sit beyond the snap radius of its real coordinate.
+                    self.gps.add_waypoint_world(bv.area_id, habitat.world_x, habitat.world_z,
+                                                label=habitat.name, poi_id=habitat.id, fork_if_completed=True)
+                else:
+                    self.gps.add_waypoint_native(bv.area_id, npx, npy, snap_poi_radius_px=28.0 * bv.scale,
+                                                 visible_only=True, fork_if_completed=True)
                 if was_completed:
                     gs_new = self.gps.get_snapshot()
                     self.engine.push_toast(
@@ -1162,7 +1292,8 @@ class D3D11FrameLockedOverlay:
             )
             self._prev_build_scale = scale
             plan_moat_px = (240.0 * ui_scale) if is_scale_steady else pad_scr
-            plan_key = (aid, self.db.state_version, hov_id, round(ui_scale, 3), round(w), round(h), baker.atlas.epoch)
+            plan_key = (aid, self.db.state_version, hov_id, round(ui_scale, 3), round(w), round(h),
+                        view.right_panel_occluded, baker.atlas.epoch)
 
             cached_cls: list[tuple[float, float, float, float, int, int, float, float, float]] | None = None
             cached_sng: list[tuple[float, float, float, float, int, int, float, float, float, float, float, dict[str, Any], tuple[float, float, float, float, int, int] | None, int]] | None = None
@@ -1219,6 +1350,7 @@ class D3D11FrameLockedOverlay:
                             ny = float(npy_arr[idx_raw])
                             is_priority = (
                                 poi["group_id"] == "boss"
+                                or (poi.get("display_species") and (poi["species_filtered"] or inv_scale >= 0.44))
                                 or poi["status"] == "verified_undone"
                                 or (hov_id is not None and poi["id"] == hov_id)
                             )
@@ -1252,10 +1384,25 @@ class D3D11FrameLockedOverlay:
 
                         occupied_cells: set[tuple[int, int]] = set()
                         cell_w, cell_h = max(20, round(28 * ui_scale)), max(14, round(18 * ui_scale))
+                        if "capturable_kibo" in self.db.active_groups or has_search:
+                            cell_w = cell_h = 8
+                        origin_x, origin_y = live_left * inv_scale, live_top * inv_scale
+                        bounds = origin_x, origin_y, origin_x + min(w, right_limit), origin_y + h
 
                         for _, poi, nx, ny in singles_raw:
                             is_hov = (hov_id is not None) and (poi["id"] == hov_id)
                             r_int = hov_r_int if is_hov else base_r_int
+                            if poi.get("display_species"):
+                                radius = max(14, round(base_r_int * 1.35))
+                                args = (poi["icon_url"], poi["display_species"], radius, max(11, font_px),
+                                        poi["status"], is_hov)
+                                image, ax, ay = habitat_sprite(*args)
+                                u0, v0, u1, v1, sw, sh = baker.atlas.ensure_qimage(("habitat", *args), image)
+                                dx, dy = place_habitat(occupied_cells, nx * inv_scale, ny * inv_scale,
+                                                       sw, sh, ax, ay, cell_w, cell_h, bounds)
+                                cached_sng.append((u0, v0, u1, v1, sw, sh, ax, ay, nx + dx * scale,
+                                                   ny + dy * scale, radius, poi, None, 0))
+                                continue
                             hit_r = float(r_int) * (1.25 if poi["group_id"] == "boss" else 1.0)
                             u0, v0, u1, v1, sw, sh, ax_off, ay_off = baker.get_marker(
                                 poi["icon"], poi["group_id"], poi["tier"], poi["status"], r_int, is_hov
@@ -1307,6 +1454,8 @@ class D3D11FrameLockedOverlay:
                     dy = (sy - c_half) if subpx else round(sy - c_half)
                     rows.append([dx, dy, float(cw), float(ch), u0, v0, u1, v1, 1.0, right_limit, 0.0, 0.0])
 
+            leader_start = len(rows)
+            leaders = []
             for u0, v0, u1, v1, sw, sh, ax_off, ay_off, nx, ny, hit_r, poi, lbl_entry, y_pad in cached_sng:
                 if nx < min_nx or nx > max_nx or ny < min_ny or ny > max_ny:
                     continue
@@ -1319,8 +1468,17 @@ class D3D11FrameLockedOverlay:
                 if rec_hits and not under_corner and 0.0 <= sx <= right_limit and 0.0 <= sy <= h:
                     self._rendered_pois.append((sx, sy, hit_r, poi))
 
-                dx = (sx - ax_off) if subpx else round(sx - ax_off)
-                dy = (sy - ay_off) if subpx else round(sy - ay_off)
+                habitat = bool(poi.get("display_species"))
+                if habitat and (abs(nx - poi["npx"]) > 1 or abs(ny - poi["npy"]) > 1):
+                    origin_x = (poi["npx"] - live_left) * inv_scale
+                    origin_y = (poi["npy"] - live_top) * inv_scale
+                    op_l = .28 if under_corner else .88
+                    leaders.append([origin_x, origin_y, sx, sy, .06, .15, .15, 2.4, op_l * .85, right_limit, 1.0, .65])
+                    leaders.append([origin_x, origin_y, sx, sy, .68, .89, .80, 1.15, op_l, right_limit, 1.0, .55])
+                    leaders.append([origin_x, origin_y, origin_x + .1, origin_y, .06, .15, .15, 6.2, op_l * .9, right_limit, 1.0, .65])
+                    leaders.append([origin_x, origin_y, origin_x + .1, origin_y, .78, .95, .88, 3.8, op_l, right_limit, 1.0, .55])
+                dx = (sx - ax_off) if subpx and not habitat else round(sx - ax_off)
+                dy = (sy - ay_off) if subpx and not habitat else round(sy - ay_off)
                 op = 0.28 if under_corner else 1.0
                 rows.append([dx, dy, float(sw), float(sh), u0, v0, u1, v1, op, right_limit, 0.0, 0.0])
                 if under_corner or lbl_entry is None:
@@ -1330,6 +1488,7 @@ class D3D11FrameLockedOverlay:
                 lx = (sx - lw * 0.5) if subpx else round(sx - lw * 0.5)
                 ly = (sy + y_pad) if subpx else round(sy + y_pad)
                 rows.append([lx, ly, float(lw), float(lh), lu0, lv0, lu1, lv1, 1.0, right_limit, 0.0, 0.0])
+            rows[leader_start:leader_start] = leaders
 
             # 2.5 Active GPS Multi-Checkpoint Path & Numbered Beacons on Big Map (shares exact live_left/live_top/inv_scale!)
             self._append_bigmap_gps_instances(
@@ -1340,6 +1499,7 @@ class D3D11FrameLockedOverlay:
             self._append_top_capsule_instances(baker, snap, w, ui_scale, rows)
 
         elif snap.mode == "overworld":
+            rows.extend(self._compass_rows(baker, snap.star_compass, w, h))
             if self.db.overlay_minimap_gps_enabled:
                 self._append_overworld_minimap_gps_instances(baker, snap, w, h, ui_scale, rows)
                 self._append_overworld_indicator(baker, snap, w, h, ui_scale, rows)
@@ -1469,6 +1629,24 @@ class D3D11FrameLockedOverlay:
                 ly = (sy - half_c - lh - 2.0) if subpx else round(sy - half_c - lh - 2.0)
                 rows.append([lx, ly, float(lw), float(lh), lu0, lv0, lu1, lv1, 0.95 if use_pill else 0.86, right_limit, 0.0, 0.0])
 
+    @staticmethod
+    def _compass_rows(baker, state, w, h):
+        for sprite in compass_sprites(state, w, h):
+            u0, v0, u1, v1, sw, sh = baker.atlas.ensure_qimage(("star_compass", sprite.image.cacheKey()), sprite.image)
+            yield [sprite.cx, sprite.cy, sw, sh, u0, v0, u1, v1, sprite.opacity, w, 3.0, math.radians(sprite.rotation)]
+
+    def _live_instances(self, baker, snap, w, h, *, rebuild):
+        if snap.mode != "overworld":
+            return self.build_gpu_instances(baker, snap, w, h)
+        if rebuild:
+            base = replace(snap, star_compass=StarCompassState())
+            self._overworld_base = self.build_gpu_instances(baker, base, w, h)
+        rows = list(self._compass_rows(baker, self._compass_smoother.state, w, h))
+        if not rows:
+            return self._overworld_base
+        arcs = np.asarray(rows, np.float32)
+        return arcs if self._overworld_base is None else np.concatenate((arcs, self._overworld_base))
+
     def _append_overworld_minimap_gps_instances(
         self,
         baker: GpuSpriteBaker,
@@ -1492,17 +1670,34 @@ class D3D11FrameLockedOverlay:
             mm_px_per_native=mm_px_nat,
             minimap_center=mm_ctr,
             minimap_scale=mm_u,
+            player_heading_deg=snap.player_heading_deg,
         )
         if ov is None:
             return
 
         cx, cy = float(ov["cx"]), float(ov["cy"])
+        radius, no_clip = ov["r_clip"], w + 64.0
+
+        def marks(kind, size):
+            for number, x, y in ov[kind]:
+                sprite = baker.get_minimap_marker(kind, number, max(5, round(size * ui_scale)))
+                _append_disc_sprite(rows, sprite, x, y, cx, cy, radius, no_clip)
+
+        marks("minimap_ghost", 6.0)
+        lane_alpha = self.db.minimap_lane_opacity
+        for ax, ay, bx, by in ov["lane_dashes"]:
+            rows.append([ax, ay, bx, by, 0.40, 0.96, 0.82, 1.18 * mm_u,
+                         lane_alpha, no_clip, 1.0, 0.70 * mm_u])
+        if ov["lane_exit_marker"] is not None:
+            sprite = baker.get_minimap_marker("lane_exit_marker", 0, max(4, round(7.5 * ui_scale)))
+            _append_disc_sprite(rows, sprite, *ov["lane_exit_marker"], cx, cy, radius, no_clip)
+        if not ov["has_target"]:
+            return
         tx, ty = float(ov["tx_clip"]), float(ov["ty_clip"])
         dx_u, dy_u = float(ov["dir_x"]), float(ov["dir_y"])
         in_disc = bool(ov["in_disc"])
         wp_num = int(ov["active_index"])
         dist_m = float(ov["dist_m"])
-        no_clip = w + 64.0
 
         # 1. Optional next-turn preview segment (WP[1] -> WP[2]) clipped analytically inside minimap disc
         nxt_seg = ov.get("next_segment")
@@ -1513,6 +1708,7 @@ class D3D11FrameLockedOverlay:
                 0.37, 0.76, 0.95, 1.85 * ui_scale,
                 0.68, no_clip, 1.0, 0.95 * ui_scale,
             ])
+        marks("minimap_upcoming", 6.5)
 
         # 2. Primary GPS guide line from player minimap chevron rim to Checkpoint #1
         vec_len = math.hypot(tx - cx, ty - cy)
@@ -1541,6 +1737,15 @@ class D3D11FrameLockedOverlay:
             lx = round(tx - dx_u * inward - lw * 0.5)
             ly = round(ty - dy_u * inward - lh * 0.5)
             rows.append([float(lx), float(ly), float(lw), float(lh), lu0, lv0, lu1, lv1, 0.92, no_clip, 0.0, 0.0])
+
+        if ov["lane_exit_rim"] is not None:
+            rx, ry = ov["lane_exit_rim"]
+            dot_radius = max(3, round(4.5 * ui_scale))
+            # Keep the whole dot just inside the rim, visible over a same-bearing GPS arrow.
+            inset = max(0.0, 1.0 - dot_radius / radius)
+            sprite = baker.get_minimap_marker("lane_exit_rim", 0, dot_radius)
+            _append_disc_sprite(rows, sprite, cx + (rx - cx) * inset, cy + (ry - cy) * inset,
+                                cx, cy, radius, no_clip)
 
     def _append_overworld_indicator(
         self, baker: GpuSpriteBaker, snap: VisionSnapshot, w: float, h: float, ui_scale: float, rows: list[list[float]]
@@ -1691,6 +1896,7 @@ class D3D11FrameLockedOverlay:
             quick_groups = [
                 ("kibo_puzzle", "奇波解谜"),
                 ("chest", "宝箱"),
+                ("daily_chest", "每日宝箱"),
                 ("astraxiom", "星律"),
                 ("wumi", "乌咪"),
                 ("egg", "奇波蛋"),
@@ -1849,8 +2055,8 @@ class D3D11FrameLockedOverlay:
             self.engine.capture.client_rect = (sx, sy, cw, ch)
             fg = win32gui.GetForegroundWindow()
             is_fg = (fg == target_hwnd) or (fg == self._hwnd)
-            if not is_fg and time.perf_counter() < self._focus_grace_until:
-                is_fg = True
+            if self.db.capture_mode == "manual" and target_hwnd != self.engine.capture.last_hwnd:
+                return None
 
             # Preserve full native client rect (16:9, 16:10 e.g. 2560x1600, 21:9 ultrawide):
             # Azur Promilia renders full-bleed native UI anchored to top-left without letterbox black bars;
@@ -1859,379 +2065,540 @@ class D3D11FrameLockedOverlay:
         except Exception:
             return None
 
+    def _apply_input_requests(self, foreground: bool) -> bool:
+        """Consume queued F6/F8 requests on the HWND thread, including on focus loss."""
+        if not foreground:
+            self._custom_keys.release(self._u32)
+            for vk in self._poll_key_down:
+                self._poll_key_down[vk] = False
+
+        old_modes = self.interactive, self.gps_draw_mode
+        with self._interactive_lock:
+            if foreground and self.db.overlay_enabled and self.db.overlay_bigmap_enabled:
+                if self._want_interactive is not None:
+                    self.interactive = self._want_interactive
+                if self._want_gps_draw is not None:
+                    self.gps_draw_mode = self._want_gps_draw
+            else:
+                self.interactive = self.gps_draw_mode = False
+            self._want_interactive = self._want_gps_draw = None
+
+        new_modes = self.interactive, self.gps_draw_mode
+        if new_modes != old_modes:
+            self._hovered_poi = None
+            self._ui_dirty = True
+        if any(old_modes) == any(new_modes):
+            return False
+        self._apply_win32_passthrough(not any(new_modes), return_focus_hwnd=self._last_target_hwnd if foreground else 0)
+        return True
+
+    def _place_background_overlay(self, target_hwnd: int) -> bool:
+        """Insert immediately above the target, in its own topmost/non-topmost band."""
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER
+        try:
+            target_topmost = bool(win32gui.GetWindowLong(target_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            overlay_topmost = bool(win32gui.GetWindowLong(self._hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            if overlay_topmost != target_topmost:
+                band = win32con.HWND_TOPMOST if target_topmost else win32con.HWND_NOTOPMOST
+                win32gui.SetWindowPos(self._hwnd, band, 0, 0, 0, 0, flags)
+            above = win32gui.GetWindow(target_hwnd, win32con.GW_HWNDPREV)
+            if above == self._hwnd:
+                return True
+            if not above:
+                above = win32con.HWND_TOPMOST if target_topmost else win32con.HWND_TOP
+            elif not target_topmost and win32gui.GetWindowLong(above, GWL_EXSTYLE) & WS_EX_TOPMOST:
+                # Inserting after a topmost HWND could promote us across the band boundary.
+                above = win32con.HWND_TOP
+            win32gui.SetWindowPos(self._hwnd, above, 0, 0, 0, 0, flags)
+            return win32gui.GetWindow(target_hwnd, win32con.GW_HWNDPREV) == self._hwnd
+        except win32gui.error:
+            return False
+
+    def _set_overlay_visible(self, visible: bool, *, topmost: bool = False) -> None:
+        if visible == self._visible and not (visible and topmost):
+            return
+        hwnd = wintypes.HWND(self._hwnd)
+        if visible:
+            if topmost:
+                # Foreground activation must raise above fullscreen/topmost game & streaming windows atomically.
+                self._visible = bool(self._u32.SetWindowPos(
+                    hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+                ))
+            else:
+                # Background show preserves the verified Z-order directly above the unfocused game.
+                self._visible = bool(self._u32.SetWindowPos(
+                    hwnd, None, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+                    | win32con.SWP_NOZORDER | win32con.SWP_SHOWWINDOW
+                ))
+        else:
+            self._u32.ShowWindow(hwnd, SW_HIDE)
+            self._visible = False
+        self._ui_dirty = True
+
+    def _needs_foreground_raise(self, target_hwnd: int) -> bool:
+        try:
+            target_top = bool(win32gui.GetWindowLong(target_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            overlay_top = bool(win32gui.GetWindowLong(self._hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            if target_top and not overlay_top:
+                return True
+            cur = win32gui.GetWindow(target_hwnd, win32con.GW_HWNDNEXT)
+            steps = 0
+            while cur and steps < 256:
+                if cur == self._hwnd:
+                    return True
+                cur = win32gui.GetWindow(cur, win32con.GW_HWNDNEXT)
+                steps += 1
+            return False
+        except win32gui.error:
+            return False
+
+    def _is_target_fullscreen(self, target_hwnd: int) -> bool:
+        try:
+            wr = win32gui.GetWindowRect(target_hwnd)
+            mon = win32api.MonitorFromWindow(target_hwnd, win32con.MONITOR_DEFAULTTONEAREST)
+            ml, mt, mr, mb = win32api.GetMonitorInfo(mon)["Monitor"]
+            return wr[0] <= ml + 2 and wr[1] <= mt + 2 and wr[2] >= mr - 2 and wr[3] >= mb - 2
+        except Exception:
+            return True
+
+    def _target_needs_topmost(self, target_hwnd: int) -> bool:
+        if not self._win11:
+            return True
+        try:
+            if bool(win32gui.GetWindowLong(target_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST):
+                return True
+        except Exception:
+            return True
+        return self._is_target_fullscreen(target_hwnd)
+
+    def _probe_overlay_window_state(self, target_hwnd: int) -> dict[str, Any]:
+        info: dict[str, Any] = {
+            "win_vis": None, "above": None, "ov_top": None, "tg_top": None,
+            "tg_fs": None, "fg": "unknown", "cloaked": -1, "ov_rect": None,
+        }
+        try:
+            if self._hwnd:
+                info["win_vis"] = bool(win32gui.IsWindowVisible(self._hwnd))
+                info["ov_top"] = bool(win32gui.GetWindowLong(self._hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+                info["ov_rect"] = tuple(int(v) for v in win32gui.GetWindowRect(self._hwnd))
+                if getattr(self, "_dwm", None) is not None:
+                    cloaked = wintypes.DWORD(0)
+                    hr = self._dwm.DwmGetWindowAttribute(
+                        wintypes.HWND(self._hwnd), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+                    )
+                    info["cloaked"] = int(cloaked.value) if hr == 0 else f"0x{hr & 0xFFFFFFFF:08X}"
+            if target_hwnd:
+                info["tg_top"] = bool(win32gui.GetWindowLong(target_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+                info["tg_fs"] = self._is_target_fullscreen(target_hwnd)
+                if self._hwnd:
+                    info["above"] = not self._needs_foreground_raise(target_hwnd)
+                fg = int(win32gui.GetForegroundWindow() or 0)
+                if fg == target_hwnd:
+                    info["fg"] = "target"
+                elif self._hwnd and fg == self._hwnd:
+                    info["fg"] = "overlay"
+                else:
+                    info["fg"] = "other"
+        except Exception:
+            pass
+        return info
+
+    def _log_capture_status(self, status: tuple[str, bool, bool, str], target_hwnd: int) -> None:
+        probe = self._probe_overlay_window_state(target_hwnd)
+        log.info(
+            "投影采集 %s foreground=%s visible=%s place=%s wda=%s present=0x%08X "
+            "win_vis=%s above=%s ov_top=%s tg_top=%s tg_fs=%s fg=%s cloaked=%s inst=%d blit=%s ov_rect=%s",
+            *status, self._wda_excluded, self.wgc_info["present_hr"] & 0xFFFFFFFF,
+            probe["win_vis"], probe["above"], probe["ov_top"], probe["tg_top"],
+            probe["tg_fs"], probe["fg"], probe["cloaked"],
+            self._last_present_inst, self._last_present_blit, probe["ov_rect"],
+        )
+
+    def _present(self, gpu: D3D11GpuEngine, lock_blit: bool, instances: np.ndarray | None) -> None:
+        self._last_present_inst = (
+            int(len(instances)) if hasattr(instances, "__len__") else (0 if instances is None else 1)
+        )
+        self._last_present_blit = bool(lock_blit)
+        start = time.perf_counter()
+        hr = gpu.present_frame(lock_blit, instances)
+        self.gpu_present_ms = round((time.perf_counter() - start) * 1000, 2)
+        interval = start - self._last_present_mono
+        if 0 < interval <= .5:
+            fps = min(240., 1. / interval)
+            self.gpu_fps_ema = round(.85*self.gpu_fps_ema + .15*fps if self.gpu_fps_ema else fps, 1)
+        self._last_present_mono = start
+        if hr != self.wgc_info.get("present_hr"):
+            log.log(logging.WARNING if hr < 0 else logging.DEBUG,
+                    "Present=0x%08X mode=%s foreground=%s visible=%s wda=%s inst=%d blit=%s",
+                    hr & 0xFFFFFFFF, self.wgc_info["mode"], self.wgc_info["foreground"],
+                    self._visible, self._wda_excluded, self._last_present_inst, self._last_present_blit)
+            self.wgc_info["present_hr"] = hr
+
     def _gpu_thread_main(self) -> None:
         gpu: D3D11GpuEngine | None = None
         try:
-            gpu = D3D11GpuEngine()
+            self._hwnd = self._create_dcomp_hwnd()
+            # Only duplicate the desktop when the HWND was successfully excluded.
+            gpu = D3D11GpuEngine(desktop_duplication=self._wda_excluded)
             self.gpu_adapter_name = gpu.adapter_name
             self.gpu_vram_mb = gpu.vram_mb
-            self.wgc_info = {
-                "available": gpu.wgc.available,
-                "borderless": gpu.wgc.borderless,
-                "target_hwnd": 0,
-                "pool_size": (0, 0),
-                "last_hr": "0x0",
-            }
-            self._hwnd = self._create_dcomp_hwnd()
+            wgc = None
+            if self._window_capture:
+                try:
+                    wgc = gpu.wgc
+                except (OSError, AttributeError) as exc:
+                    log.warning("WGC 初始化失败，改用 PrintWindow (%s)", type(exc).__name__)
             gpu.bind_hwnd(self._hwnd, 1920, 1080)
-            gpu.present_frame(False, None)
-            # Align OutputDuplication session AFTER overlay HWND is bound with permanent WDA_EXCLUDEFROMCAPTURE
-            if not self.allow_capture:
-                gpu._recreate_duplication(force=True)
             self.wgc_info = {
-                "mode": "record_demo_obs" if self.allow_capture else ("dxgi_dupl_standby" if gpu.dupl_available else "standby"),
-                "win11": sys.getwindowsversion().build >= 22000,
-                "dupl_ready": False if self.allow_capture else bool(gpu.dupl_available),
-                "wda_excluded": self._wda_excluded,
-                "wda_runtime_switches": self._wda_runtime_switches,
+                "mode": "standby", "foreground": False, "overlay_visible": False, "target_hwnd": 0,
+                "win11": self._win11, "allow_capture": self.allow_capture,
+                "wda_excluded": self._wda_excluded, "wda_runtime_switches": self._wda_runtime_switches,
+                "available": bool(wgc and wgc.available), "borderless": False, "pool_size": (0, 0),
+                "last_hr": "0x0", "dupl_ready": gpu.dupl_available, "dupl": dict(gpu.dupl_stats),
                 "fallback_frames": 0,
-                "dupl": dict(gpu.dupl_stats),
             }
+            self._present(gpu, False, None)
             baker = GpuSpriteBaker(gpu.atlas)
-            if self.allow_capture:
-                log.info("可录屏演示模式已启用（OBS/录屏软件可见叠加层，采集走单窗口零重影模式）")
-            else:
-                log.info("D3D11 初始化完成 DXGI ready=%s", gpu.dupl_available)
+            log.info("投影初始化 win11=%s WGC=%s DXGI=%s WDA=%s", self._win11,
+                     self.wgc_info["available"], gpu.dupl_available, self._wda_excluded)
         except Exception as exc:
-            log.exception("D3D11 / DXGI 初始化失败")
+            log.exception("D3D11 投影初始化失败")
             self.init_error = str(exc)
-            self._ready_evt.set()
+            if self._hwnd:
+                self._u32.DestroyWindow(wintypes.HWND(self._hwnd))
+                self._hwnd = 0
             if gpu is not None:
                 gpu.close()
+            self._ready_evt.set()
             return
 
         self._ready_evt.set()
-
-        is_win11_or_newer = sys.getwindowsversion().build >= 22000
-        last_state_ver = -1
-        last_gps_ver = -1
+        last_state_ver = last_gps_ver = -1
         last_mode = "idle"
-        last_overworld_probe_ts = 0.0
-        last_anim_present_mono = 0.0
+        last_overworld_probe_ts = last_anim_present_mono = 0.0
         was_locked_blit = False
+        was_foreground = None
         dupl_ever_ok = bool(gpu.dupl_available)
         dupl_unavail_streak = 0
         capture_status = None
-        next_status_log = 0.
-        fallback_frames = 0
-        prev_loop_mono = time.perf_counter()
+        next_status_log = 0.0
+        next_vision_mono = 0.
+        last_compass = StarCompassState()
+        last_base_key = None
+        last_overworld_instances = None
         session = diagnostics.current()
 
         try:
             while self._running:
                 t_loop0 = time.perf_counter()
                 self._pump_messages()
-
-                # Apply pending interactive F8 or F6 GPS route-drawing toggle (only touch Win32 ex-style when combined state flips!)
-                prev_any_input = self.interactive or self.gps_draw_mode
-                with self._interactive_lock:
-                    want_inter = self._want_interactive
-                    self._want_interactive = None
-                    want_gps = self._want_gps_draw
-                    self._want_gps_draw = None
-                if not self.db.overlay_enabled or not self.db.overlay_bigmap_enabled:
-                    want_inter = want_gps = False
-                ui_toggled = False
-                if want_inter is not None and want_inter != self.interactive:
-                    self.interactive = want_inter
-                    ui_toggled = True
-                if want_gps is not None and want_gps != self.gps_draw_mode:
-                    self.gps_draw_mode = want_gps
-                    ui_toggled = True
-                new_any_input = self.interactive or self.gps_draw_mode
-                passthrough_flipped = (new_any_input != prev_any_input)
-
                 found = self.engine.capture.find_target_window() if self.db.overlay_enabled else None
+                if found and self._last_target_hwnd and found[0] != self._last_target_hwnd:
+                    # No pose, locked texture or input state may cross target bindings.
+                    if wgc is not None:
+                        wgc.stop_session()
+                    self._present(gpu, False, None)
+                    self.engine.set_capture_idle()
+                    self._apply_input_requests(False)
+                    was_locked_blit, last_mode, was_foreground = False, "idle", None
                 if found:
                     self._last_target_hwnd = found[0]
                 vp_info = self._extract_target_viewport_rect(found[0]) if found else None
                 if vp_info and vp_info[1]:
                     self._poll_foreground_hotkeys()
-                    # Re-read any toggle triggered synchronously by hardware poll in the same frame
-                    with self._interactive_lock:
-                        if self._want_interactive is not None:
-                            want_inter = self._want_interactive
-                            self._want_interactive = None
-                        if self._want_gps_draw is not None:
-                            want_gps = self._want_gps_draw
-                            self._want_gps_draw = None
-                    if not self.db.overlay_enabled or not self.db.overlay_bigmap_enabled:
-                        want_inter = want_gps = False
-                    if want_inter is not None and want_inter != self.interactive:
-                        self.interactive = want_inter
-                        ui_toggled = True
-                    if want_gps is not None and want_gps != self.gps_draw_mode:
-                        self.gps_draw_mode = want_gps
-                        ui_toggled = True
-                    new_any_input = self.interactive or self.gps_draw_mode
-                    passthrough_flipped = (new_any_input != prev_any_input)
-                else:
-                    for vk in self._poll_key_down:
-                        self._poll_key_down[vk] = False
-
-                if ui_toggled:
-                    self._hovered_poi = None
-                    self._ui_dirty = True
-                if passthrough_flipped and vp_info and vp_info[1]:
-                    want_pass = not new_any_input
-                    self._apply_win32_passthrough(want_pass, return_focus_hwnd=self._last_target_hwnd)
-                    if want_pass and found:
+                    if self._apply_input_requests(True):
                         vp_info = self._extract_target_viewport_rect(found[0])
+                if not vp_info or not vp_info[1]:
+                    self._apply_input_requests(False)
 
-                # Safety Rule: If the game is closed, minimized, OR user Alt+Tabbed to another app ->
-                # IMMEDIATELY clear D3D11 swapchain to transparent and hide window in <4ms!
-                if found is None or vp_info is None or not vp_info[1]:
-                    if prev_any_input or self.interactive or self.gps_draw_mode:
-                        self.interactive = False
-                        self.gps_draw_mode = False
-                        self._apply_win32_passthrough(True, return_focus_hwnd=0)
+                if found is None or vp_info is None:
+                    self._compass_smoother.update(StarCompassState(), t_loop0)
                     if self._visible or was_locked_blit:
-                        gpu.present_frame(False, None)
-                        self._u32.ShowWindow(wintypes.HWND(self._hwnd), SW_HIDE)
-                        self._visible = False
-                        was_locked_blit = False
-                    gpu.wgc.stop_session()
+                        self._present(gpu, False, None)
+                        self._set_overlay_visible(False)
+                    if wgc is not None and wgc.target_hwnd:
+                        wgc.stop_session()
+                    self.wgc_info.update(mode="idle", foreground=False, overlay_visible=False,
+                                         target_hwnd=0, pool_size=(0, 0), borderless=False)
                     if session and session.window[0]:
                         session.binding(0, None)
                     self.engine.set_capture_idle()
-                    last_mode = "idle"
+                    was_locked_blit, last_mode, was_foreground = False, "idle", None
                     time.sleep(0.035)
-                    prev_loop_mono = time.perf_counter()
                     continue
 
                 target_hwnd, target_title = found
+                vp_rect, is_fg, _ = vp_info
+                vx, vy, vw, vh = vp_rect
                 if session:
                     session.binding(target_hwnd, self.engine.capture.client_rect)
-                vp_rect, _, _ = vp_info
-                vx, vy, vw, vh = vp_rect
 
-                # Keep DirectComposition window aligned 1:1 with the game's 16:9 game viewport
+                focus_changed = is_fg != was_foreground
+                if focus_changed and not is_fg:
+                    self._set_overlay_visible(False)
+                if focus_changed or vp_rect != self._cur_rect:
+                    if was_locked_blit:
+                        self._present(gpu, False, None)
+                        was_locked_blit = False
+                    self._ui_dirty = True
+                was_foreground = is_fg
+                aligned = True
                 if vp_rect != self._cur_rect:
-                    self._cur_rect = vp_rect
-                    self._u32.SetWindowPos(
-                        wintypes.HWND(self._hwnd), HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE
-                    )
-                    gpu.resize_swapchain(vw, vh)
-                    self._ui_dirty = True
+                    aligned = bool(self._u32.SetWindowPos(
+                        wintypes.HWND(self._hwnd), None, vx, vy, vw, vh,
+                        SWP_NOACTIVATE | win32con.SWP_NOZORDER
+                    ))
+                    if aligned:
+                        self._cur_rect = vp_rect
+                        gpu.resize_swapchain(vw, vh)
 
-                if not self._visible:
-                    self._u32.ShowWindow(wintypes.HWND(self._hwnd), SW_SHOWNOACTIVATE)
-                    self._apply_win32_passthrough(
-                        not (self.interactive or self.gps_draw_mode), return_focus_hwnd=target_hwnd
-                    )
-                    self._visible = True
-                    self._ui_dirty = True
+                place_mode = "bg_sameband"
+                if is_fg:
+                    if self._target_needs_topmost(target_hwnd):
+                        need_raise = focus_changed or not self._visible or self._needs_foreground_raise(target_hwnd)
+                        if aligned and need_raise:
+                            self._set_overlay_visible(True, topmost=True)
+                            gpu.commit_composition()
+                        elif not aligned:
+                            self._set_overlay_visible(False)
+                        place_mode = "fg_topmost"
+                    else:
+                        same_band_ok = aligned and self._place_background_overlay(target_hwnd)
+                        if same_band_ok and not self._needs_foreground_raise(target_hwnd):
+                            was_vis = self._visible
+                            self._set_overlay_visible(True, topmost=False)
+                            if focus_changed or not was_vis:
+                                gpu.commit_composition()
+                            place_mode = "fg_sameband"
+                        elif aligned:
+                            self._set_overlay_visible(True, topmost=True)
+                            gpu.commit_composition()
+                            place_mode = "fg_topmost_fallback"
+                        else:
+                            self._set_overlay_visible(False)
+                            place_mode = "fg_unaligned"
+                else:
+                    aligned = aligned and self._place_background_overlay(target_hwnd)
+                    was_vis = self._visible
+                    self._set_overlay_visible(aligned)
+                    if aligned and (focus_changed or not was_vis):
+                        gpu.commit_composition()
+                    place_mode = "bg_sameband"
 
-                # Rock-Solid Single-Backend 165Hz VSync Capture (0 Yellow Border, 0 WDA Toggling, 0 PrintWindow/BitBlt Ping-Pong!):
-                # - Win10 (Build < 22000): NEVER touch WGC (100% zero yellow border); lock directly onto `IDXGIOutputDuplication`
-                #   with hardware 8ms VSync event wait and permanent `WDA_EXCLUDEFROMCAPTURE`.
-                # - Win11+ (Build >= 22000): borderless WGC if supported, else `IDXGIOutputDuplication`.
                 t_cap0 = time.perf_counter()
                 acq = "unavailable"
-                cap_tag = "none"
+                cap_tag = "window_printwindow"
+                cpu_capture = None
+                # Fill the intervals between vision samples with render-only
+                # frames. These use cached GPS rows and never acquire or run CV.
+                render_only = (last_mode == "overworld" and self._compass_smoother.moving
+                               and t_loop0 < next_vision_mono and not self._ui_dirty and self._visible)
+                if render_only:
+                    acq, cap_tag = "timeout", self.wgc_info["mode"]
+                elif wgc is not None:
+                    try:
+                        acq = wgc.acquire_window_viewport(target_hwnd, vp_rect)
+                    except OSError:
+                        acq = "unavailable"
+                    if acq in ("new_frame", "timeout"):
+                        cap_tag = "wgc_vram_borderless" if wgc.borderless else "wgc_window"
+                    elif wgc.target_hwnd:
+                        wgc.stop_session()
+                elif is_fg and self._wda_excluded:
+                    acq = gpu.acquire_duplication_viewport(
+                        vp_rect, timeout_ms=1 if self._compass_smoother.moving else 8, target_hwnd=target_hwnd)
+                    cap_tag = "dxgi_dupl_borderless"
+                    if acq == "unavailable":
+                        dupl_unavail_streak += 1
+                        if dupl_ever_ok or dupl_unavail_streak < 15:
+                            cap_tag = "dxgi_recovering"
+                        else:
+                            cap_tag = "window_printwindow"
+                    elif acq != "stale":
+                        dupl_ever_ok, dupl_unavail_streak = True, 0
 
-                if self.allow_capture:
-                    # OBS / Screen-Recorder Demo Mode: overlay is visible to OBS (WDA_NONE), while vision reads
-                    # strictly from target game HWND via PrintWindow so our overlay never feeds back into detection.
-                    cap_fb = self.engine.capture.capture_viewport()
-                    if cap_fb is not None:
-                        vp_frame, srect, thwnd, ttitle, cxy, cmono, cms, _ = cap_fb
-                        snap = self.engine.process_frame(
-                            vp_frame, screen_rect=srect, hwnd=thwnd, title=ttitle,
-                            cursor_xy=cxy, capture_mono=cmono, capture_ms=cms, capture_method="record_demo_obs"
-                        )
-                        if last_mode == "big_map" and snap.mode != "big_map" and (self.interactive or self.gps_draw_mode):
-                            self.interactive = False
-                            self.gps_draw_mode = False
-                            self._hovered_poi = None
-                            self._apply_win32_passthrough(True, return_focus_hwnd=target_hwnd)
-                        last_mode = snap.mode
-                        inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]))
-                        gpu.present_frame(blit_locked_frame=False, instances=inst)
-                        now_end = time.perf_counter()
-                        dt_loop = max(1e-4, now_end - prev_loop_mono)
-                        prev_loop_mono = now_end
-                        inst_fps = min(240.0, 1.0 / dt_loop)
-                        self.gpu_fps_ema = round(inst_fps if self.gpu_fps_ema <= 0.0 else (0.85 * self.gpu_fps_ema + 0.15 * inst_fps), 1)
-                    time.sleep(0.004)
+                if cap_tag == "window_printwindow" and not render_only:
+                    cpu_capture = self.engine.capture.capture_viewport(window_only=True)
+                    if cpu_capture is not None:
+                        if cpu_capture[2] == target_hwnd and cpu_capture[1] == vp_rect:
+                            acq = "new_frame"
+                        else:
+                            acq = "stale"
+
+                self.wgc_info.update(
+                    mode=cap_tag, foreground=is_fg, overlay_visible=self._visible, target_hwnd=target_hwnd,
+                    place_mode=place_mode,
+                    dupl_ready=gpu.dupl_available, dupl=dict(gpu.dupl_stats),
+                    borderless=bool(wgc and wgc.borderless), pool_size=wgc.pool_size if wgc else (0, 0),
+                    last_hr=f"0x{wgc.last_hr & 0xFFFFFFFF:08X}" if wgc else gpu.dupl_stats["last_hr"],
+                )
+                status = (cap_tag, is_fg, self._visible, place_mode)
+                should_log_status = status != capture_status and t_loop0 >= next_status_log
+
+                # A blocking capture can span a rebind, resize or focus change.
+                if (acq == "stale" or not self.engine.capture.binding_current()
+                        or not current_client(target_hwnd, vp_rect, self._hwnd, require_foreground=is_fg)):
+                    self._present(gpu, False, None)
+                    was_locked_blit = False
+                    if should_log_status:
+                        capture_status = status
+                        next_status_log = t_loop0 + 1.0
+                        self._log_capture_status(status, target_hwnd)
                     continue
 
-                if is_win11_or_newer:
-                    acq_w = gpu.wgc.acquire_window_viewport(target_hwnd, vp_rect)
-                    if gpu.wgc.borderless and acq_w in ("new_frame", "timeout"):
-                        acq = acq_w
-                        cap_tag = "wgc_vram_borderless"
-                    else:
-                        gpu.wgc.stop_session()
-
-                if acq == "unavailable":
-                    acq_d = gpu.acquire_duplication_viewport(vp_rect, timeout_ms=8)
-                    if acq_d in ("new_frame", "timeout"):
-                        acq = acq_d
-                        cap_tag = "dxgi_dupl_borderless"
-                        dupl_ever_ok = True
-                        dupl_unavail_streak = 0
-                    else:
-                        dupl_unavail_streak += 1
-
-                self.wgc_info = {
-                    "mode": cap_tag if acq != "unavailable" else ("dxgi_recovering" if dupl_ever_ok else "fallback_compat"),
-                    "win11": is_win11_or_newer,
-                    "wda_excluded": self._wda_excluded,
-                    "wda_runtime_switches": self._wda_runtime_switches,
-                    "fallback_frames": fallback_frames,
-                    "dupl": dict(gpu.dupl_stats),
-                }
-
-                status = self.wgc_info["mode"]
-                if status != capture_status and t_loop0 >= next_status_log:
-                    capture_status = status
-                    next_status_log = t_loop0 + 5
-                    level = logging.WARNING if acq == "unavailable" else logging.INFO
-                    log.log(level, "DXGI / WGC 捕获状态 %s", status)
-
                 cur_gps_ver = self.gps.gps_version if self.gps is not None else 0
-
                 if was_locked_blit and not self.db.overlay_bigmap_enabled:
-                    gpu.present_frame(False, None)
+                    self._present(gpu, False, None)
                     was_locked_blit = False
                 if acq == "new_frame":
-                    now_wall = time.time()
-                    want_probes = (last_mode == "overworld") and ((now_wall - last_overworld_probe_ts) >= 0.26)
-                    if want_probes:
-                        last_overworld_probe_ts = now_wall
-                    used_fast_mm = (last_mode == "big_map") and (not want_probes)
-                    sub_gray, mm_bgra, probes = gpu.gpu_downsample_and_read_minimap(
-                        read_overworld_probes=want_probes,
-                        big_map_fast_hint=used_fast_mm,
-                    )
-                    # If player just closed Big Map on this frame, fetch full 282x262 minimap ROI in 0.07ms so frame #1 GPS locks!
-                    if used_fast_mm and detect_minimap_player_heading(mm_bgra, full_size=(vw, vh)) is not None:
-                        mm_bgra, probes = gpu.gpu_read_full_minimap_roi(read_overworld_probes=True)
-                        want_probes = True
-                        last_overworld_probe_ts = now_wall
-                    cap_ms = (time.perf_counter() - t_cap0) * 1000.0
+                    if cpu_capture is None:
+                        now_wall = time.time()
+                        want_probes = (last_mode == "overworld") and ((now_wall - last_overworld_probe_ts) >= 0.26)
+                        if want_probes:
+                            last_overworld_probe_ts = now_wall
+                        used_fast_mm = (last_mode == "big_map") and (not want_probes)
+                        sub_gray, mm_bgra, probes = gpu.gpu_downsample_and_read_minimap(
+                            read_overworld_probes=want_probes,
+                            big_map_fast_hint=used_fast_mm,
+                        )
+                        # If player just closed Big Map on this frame, fetch full 282x262 minimap ROI in 0.07ms so frame #1 GPS locks!
+                        if used_fast_mm and detect_minimap_player_heading(mm_bgra, full_size=(vw, vh)) is not None:
+                            mm_bgra, probes = gpu.gpu_read_full_minimap_roi(read_overworld_probes=True)
+                            want_probes = True
+                            last_overworld_probe_ts = now_wall
+                        cap_ms = (time.perf_counter() - t_cap0) * 1000.0
 
-                    pt = wintypes.POINT()
-                    self._u32.GetCursorPos(ctypes.byref(pt))
-                    snap = self.engine.process_gpu_frame(
-                        sub_gray,
-                        mm_bgra,
-                        probes=probes if want_probes else None,
-                        screen_rect=vp_rect,
-                        hwnd=target_hwnd,
-                        title=target_title,
-                        cursor_xy=(int(pt.x), int(pt.y)),
-                        capture_mono=t_cap0,
-                        capture_ms=cap_ms,
-                        capture_method=cap_tag,
-                    )
+                        pt = wintypes.POINT()
+                        self._u32.GetCursorPos(ctypes.byref(pt))
+                        snap = self.engine.process_gpu_frame(
+                            sub_gray,
+                            mm_bgra,
+                            probes=probes if want_probes else None,
+                            screen_rect=vp_rect,
+                            hwnd=target_hwnd,
+                            title=target_title,
+                            cursor_xy=(int(pt.x), int(pt.y)),
+                            capture_mono=t_cap0,
+                            capture_ms=cap_ms,
+                            capture_method=cap_tag,
+                        )
+                    else:
+                        vp_frame, srect, thwnd, ttitle, cxy, cmono, cms, method = cpu_capture
+                        snap = self.engine.process_frame(
+                            vp_frame, screen_rect=srect, hwnd=thwnd, title=ttitle, cursor_xy=cxy,
+                            capture_mono=cmono, capture_ms=cms, capture_method=method,
+                        )
+                        self.wgc_info["fallback_frames"] += 1
 
-                    # Auto-restore 100% mouse passthrough & return focus to the game the instant player closes Big Map!
                     if last_mode == "big_map" and snap.mode != "big_map" and (self.interactive or self.gps_draw_mode):
-                        self.interactive = False
-                        self.gps_draw_mode = False
+                        self.interactive = self.gps_draw_mode = False
                         self._hovered_poi = None
-                        self._apply_win32_passthrough(True, return_focus_hwnd=target_hwnd)
+                        self._apply_win32_passthrough(True, return_focus_hwnd=target_hwnd if is_fg else 0)
 
+                    force_present = self._ui_dirty or last_mode != snap.mode or was_locked_blit
                     last_mode = snap.mode
                     last_state_ver = self.db.state_version
-                    last_gps_ver = self.gps.gps_version if self.gps is not None else 0
-
-                    # Always present every new captured GPU frame (even during 120ms hold window) so terrain NEVER freezes!
+                    last_gps_ver = cur_gps_ver
                     self._ui_dirty = False
                     t_p0 = time.perf_counter()
-                    lock_blit = (self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None)
-                    inst = self.build_gpu_instances(
-                        baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]), use_atw=False
-                    )
-                    gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
-                    now_end = time.perf_counter()
-                    self.gpu_present_ms = round((now_end - t_p0) * 1000.0, 2)
-                    last_anim_present_mono = now_end
+                    compass = self._compass_smoother.sample(snap, self.db, t_p0)
+                    base_key = None
+                    if snap.mode == "overworld":
+                        base_key = (snap.active_area_id, snap.player_known, snap.player_wx, snap.player_wz,
+                                    snap.player_heading_deg, snap.minimap_cx, snap.minimap_cy, snap.minimap_ui_scale,
+                                    snap.mm_1080_px_per_native, last_state_ver, cur_gps_ver,
+                                    self.gps.lane_exit_marker if self.gps is not None else None, bool(snap.recent_toasts))
+                    rebuild = (base_key is None or base_key != last_base_key or force_present
+                               or bool(snap.recent_toasts) or self.interactive or self.gps_draw_mode)
+                    # The recording mode exposes an overlay-only layer to recorders.
+                    lock_blit = (self._visible and is_fg and not self.allow_capture and self.db.overlay_enabled
+                                 and self.db.overlay_bigmap_enabled and snap.mode == "big_map"
+                                 and snap.big_map_view is not None)
+                    if self._visible and (rebuild or compass != last_compass):
+                        if lock_blit and cpu_capture is not None:
+                            # PrintWindow returns the same native BGRA pixels just processed by vision.
+                            gpu.upload_cpu_bgra_to_viewport(cpu_capture[0])
+                        inst = self._live_instances(baker, snap, float(vw), float(vh), rebuild=rebuild)
+                        if (snap.mode != "overworld" or force_present
+                                or not np.array_equal(inst, last_overworld_instances)):
+                            self._present(gpu, lock_blit, inst)
+                            last_anim_present_mono = t_p0
+                        last_overworld_instances = inst if snap.mode == "overworld" else None
+                        last_compass, last_base_key = compass, base_key
                     was_locked_blit = lock_blit
+                    if should_log_status:
+                        capture_status = status
+                        next_status_log = t_loop0 + 1.0
+                        self._log_capture_status(status, target_hwnd)
 
-                    dt_loop = max(1e-4, now_end - prev_loop_mono)
-                    prev_loop_mono = now_end
-                    inst_fps = min(240.0, 1.0 / dt_loop)
-                    self.gpu_fps_ema = round(inst_fps if self.gpu_fps_ema <= 0.0 else (0.85 * self.gpu_fps_ema + 0.15 * inst_fps), 1)
-
-                    # CRITICAL 165Hz VSync Pacing:
-                    # In `big_map` mode, DO NOT `time.sleep` after Present! `AcquireNextFrame(timeout_ms=8)` paces directly
-                    # to DWM's hardware 165Hz (6.06ms) VSync event with zero timer-jitter beat drops!
                     if snap.mode != "big_map":
                         if snap.mode == "overworld":
                             gps_act = bool(self.gps is not None and self.gps.get_snapshot().active)
                             target_dt = 0.016 if gps_act else 0.024
+                            next_vision_mono = t_loop0 + target_dt
+                            if self._compass_smoother.moving:
+                                target_dt = min(target_dt, COMPASS_FRAME_S)
                         else:
                             target_dt = 0.024
                         rem_dt = target_dt - (time.perf_counter() - t_loop0)
                         if rem_dt > 0.001:
                             time.sleep(rem_dt)
+                    elif cpu_capture is not None:
+                        time.sleep(0.008)
 
                 elif acq == "timeout":
                     now_t = time.perf_counter()
                     snap = self.engine.get_snapshot()
+                    compass = self._compass_smoother.sample(snap, self.db, now_t)
                     open_age = (now_t - snap.big_map_open_mono) if snap.big_map_open_mono > 0 else 99.0
                     animating = bool(snap.recent_toasts) or (
                         snap.mode == "big_map" and not (self.interactive or self.gps_draw_mode) and open_age <= 2.5
                     )
                     need_anim_tick = animating and ((now_t - last_anim_present_mono) >= 0.016)
-                    if (
-                        self._ui_dirty
-                        or self.db.state_version != last_state_ver
-                        or cur_gps_ver != last_gps_ver
-                        or need_anim_tick
-                    ):
+                    rebuild = (self._ui_dirty or self.db.state_version != last_state_ver
+                               or cur_gps_ver != last_gps_ver or need_anim_tick)
+                    compass_tick = compass != last_compass and now_t - last_anim_present_mono >= COMPASS_FRAME_S
+                    if rebuild or compass_tick:
                         last_state_ver = self.db.state_version
                         last_gps_ver = cur_gps_ver
                         self._ui_dirty = False
-                        lock_blit = (self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None and was_locked_blit)
-                        inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]))
-                        gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
-                        last_anim_present_mono = time.perf_counter()
-                    elif cap_tag == "wgc_vram_borderless":
-                        # Only non-blocking Win11 WGC TryGetNextFrame needs a 1.5ms micro-yield; DXGI already waited 8ms in kernel!
+                        if self._visible and snap.window_hwnd == target_hwnd and snap.viewport_screen_rect == vp_rect:
+                            lock_blit = (is_fg and was_locked_blit and self.db.overlay_enabled
+                                         and self.db.overlay_bigmap_enabled and snap.mode == "big_map"
+                                         and snap.big_map_view is not None)
+                            inst = self._live_instances(baker, snap, float(vw), float(vh), rebuild=rebuild)
+                            self._present(gpu, lock_blit, inst)
+                            last_overworld_instances = inst if snap.mode == "overworld" else None
+                            last_compass = compass
+                            was_locked_blit = lock_blit
+                        elif self._visible:
+                            self._present(gpu, False, None)
+                            was_locked_blit = False
+                        last_anim_present_mono = now_t
+                    if render_only:
+                        # Sleep to the earlier deadline without adding a second
+                        # capture timeout to a six-millisecond render interval.
+                        delay = min(next_vision_mono, last_anim_present_mono + COMPASS_FRAME_S) - time.perf_counter()
+                        if delay > 0:
+                            time.sleep(delay)
+                    elif wgc is not None and not (rebuild or compass_tick):
+                        # WGC polls without blocking. DXGI already waited for VSync.
                         time.sleep(0.0015)
-
-                elif dupl_ever_ok:
-                    # Transient desktop transition (e.g. UAC / mode switch) on a confirmed DXGI Duplication desktop:
-                    # NEVER flip WDA or trigger slow 26ms PrintWindow/BitBlt ping-pong! Wait quietly for _recreate_duplication.
-                    if (dupl_unavail_streak >= 25 or not self.db.overlay_bigmap_enabled) and was_locked_blit:
-                        gpu.present_frame(False, None)
-                        was_locked_blit = False
-                    time.sleep(0.004)
-
-                elif dupl_unavail_streak >= 15:
-                    # Dedicated compatibility path ONLY for virtual-display headless machines where DuplicateOutput never existed
-                    fallback_frames += 1
-                    cap_fb = self.engine.capture.capture_viewport()
-                    if cap_fb is not None:
-                        vp_frame, srect, thwnd, ttitle, cxy, cmono, cms, _ = cap_fb
-                        gpu.upload_cpu_bgra_to_viewport(
-                            vp_frame if vp_frame.shape[2] == 4 else np.dstack([vp_frame, np.full(vp_frame.shape[:2], 255, dtype=np.uint8)])
-                        )
-                        snap = self.engine.process_frame(
-                            vp_frame, screen_rect=srect, hwnd=thwnd, title=ttitle,
-                            cursor_xy=cxy, capture_mono=cmono, capture_ms=cms, capture_method="d3d11_dib_fallback"
-                        )
-                        if last_mode == "big_map" and snap.mode != "big_map" and (self.interactive or self.gps_draw_mode):
-                            self.interactive = False
-                            self.gps_draw_mode = False
-                            self._hovered_poi = None
-                            self._apply_win32_passthrough(True, return_focus_hwnd=target_hwnd)
-                        last_mode = snap.mode
-                        lock_blit = (self.db.overlay_enabled and self.db.overlay_bigmap_enabled and snap.mode == "big_map" and snap.big_map_view is not None)
-                        inst = self.build_gpu_instances(baker, snap, float(gpu._sc_size[0]), float(gpu._sc_size[1]))
-                        gpu.present_frame(blit_locked_frame=lock_blit, instances=inst)
-                        was_locked_blit = lock_blit
-                    time.sleep(0.008)
+                    if should_log_status:
+                        capture_status = status
+                        next_status_log = t_loop0 + 1.0
+                        self._log_capture_status(status, target_hwnd)
                 else:
-                    time.sleep(0.004)
+                    if was_locked_blit and (cap_tag == "window_printwindow" or dupl_unavail_streak >= 25):
+                        self._present(gpu, False, None)
+                        was_locked_blit = False
+                    time.sleep(0.008 if cap_tag == "window_printwindow" else 0.004)
         finally:
-            if self._hwnd:
-                try:
+            try:
+                if self._hwnd:
+                    self._custom_keys.release(self._u32)
                     self._u32.DestroyWindow(wintypes.HWND(self._hwnd))
-                except Exception:
-                    pass
-            gpu.close()
+            finally:
+                self._hwnd = 0
+                gpu.close()

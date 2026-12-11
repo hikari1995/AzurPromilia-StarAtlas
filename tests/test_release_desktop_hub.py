@@ -103,20 +103,20 @@ class ReleaseHubTests(unittest.TestCase):
                     self.assertGreaterEqual(widget.width(), widget.sizeHint().width(), name)
                     self.assertGreaterEqual(widget.height(), widget.sizeHint().height(), name)
 
-    def test_01_render_four_pages(self):
+    def test_01_render_six_pages(self):
         self.assertEqual((self.hub.minimumWidth(), self.hub.minimumHeight()), (860, 540))
         self.assertEqual(self.hub.sidebar.width(), 182)
         bar = self.hub.findChild(TitleBar)
         self.assertEqual(bar.height(), 30)
         self.assertFalse(bar.findChildren(QLabel))
-        self.assertEqual([b.text() for b in bar.findChildren(QPushButton)], ["−", "×"])
+        self.assertEqual([b.text() for b in bar.findChildren(QPushButton)], ["置顶", "−", "×"])
         self.assertEqual([w for w in self.hub.findChildren(QLabel) if w.text() == app_meta.APP_NAME],
                          [self.hub.sidebar.findChild(QLabel, "brand")])
         logo, = [w for w in self.hub.sidebar.findChildren(QLabel) if w.pixmap() is not None]
         self.assertEqual((logo.width(), logo.height()), (34, 34))
         self.assertEqual(logo.pixmap().width() / logo.pixmap().devicePixelRatioF(), 34)
         self.assertFalse(self.hub.windowIcon().isNull())
-        for i in range(4):
+        for i in range(6):
             self.press(self.hub.nav[i])
             self.assertEqual(self.hub.pages.currentIndex(), i)
             self.assertTrue(self.hub.pages.currentWidget().isVisible())
@@ -147,12 +147,126 @@ class ReleaseHubTests(unittest.TestCase):
                 self.assertGreater(bright, 100)
             if i in (0, 1, 3):
                 name = {0: "verify_hub_home.png", 1: "verify_hub_layers.png", 3: "verify_hub_about.png"}[i]
-                self.assertTrue(img.save(str(ROOT / "design_reference" / name)))
+                self.assertTrue(img.save(str(Path(self.temp) / name)))
         self.addCleanup(self.hub.resize, 940, 580)
         self.hub.resize(860, 540)
-        for i in range(4):
+        for i in range(6):
             self.press(self.hub.nav[i])
             self.assert_page_fits()
+
+    def test_v102_record_keys_and_release_only_launcher_undo(self):
+        self.hub.select_tab(2)
+        with patch("ap_map_overlay.control_hub_window.ctypes.windll.user32.UnregisterHotKey") as release:
+            self.hub.hotkeys = object()
+            release.assert_called_once_with(None, 0xA103)
+        key = self.hub.key_buttons["hotkey_mark_nearest"]
+        self.press(key)
+        QTest.keyClick(key, Qt.Key_7, Qt.ControlModifier | Qt.ShiftModifier)
+        self.assertEqual((self.db.hotkey_mark_nearest, key.text()), ("Ctrl+Shift+7", "Ctrl+Shift+7"))
+        for invalid in (Qt.Key_F8, Qt.Key_Escape):
+            self.press(key)
+            QTest.keyClick(key, invalid)
+            self.assertEqual(self.db.hotkey_mark_nearest, "Ctrl+Shift+7")
+        self.press(key)
+        QTest.keyClick(key, Qt.Key_N, Qt.AltModifier)
+        self.assertIn("重复", self.hub.key_hint.text())
+        self.press(self.hub.reset_keys)
+        self.assertEqual((self.db.hotkey_mark_nearest, self.db.hotkey_skip_gps, self.db.hotkey_undo_mark),
+                         ("Alt+E", "Alt+N", "Ctrl+Alt+Z"))
+
+    def test_v102_shortcuts_web_daily_skip_and_replay(self):
+        h = self.hub
+        h.select_tab(4)
+        self.assertEqual(len(h.preset_buttons), 43)
+        boot = self.api("/api/bootstrap")
+        self.assertEqual(boot["app_version"], "v1.1.0")
+        for area in boot["areas"]:
+            aid = area["area_id"]
+            h.preset_area.setCurrentIndex(h.preset_area.findData(aid))
+            self.app.processEvents()
+            self.assert_page_fits()
+            self.assertEqual(area["routes"][-1]["name"], "每日宝箱 · 扫图路线")
+            idx = len(area["routes"]) - 1
+            btn = h.preset_buttons[(aid, idx, 0)]
+            self.assertTrue(btn.isVisible())
+            self.press(btn)
+            snap = self.gps.get_snapshot()
+            self.assertEqual((snap.area_id, len(snap.waypoints)), (aid, {100000:47,101000:50,200000:3}[aid]))
+            self.assertEqual(self.api("/api/live")["gps"]["route_id"], snap.route_id)
+            self.press(h.skip)
+            self.assertEqual(self.gps.get_snapshot().active_idx, 1)
+            self.press(h.replay)
+            self.assertEqual(self.gps.get_snapshot().active_idx, 0)
+            self.gps.set_active_index(len(snap.waypoints)-1)
+            skipped = self.api("/api/gps/skip", {})
+            self.assertTrue(skipped["ok"] and skipped["gps"]["completed"])
+            self.assertFalse(self.api("/api/gps/skip", {})["ok"])
+            h.refresh()
+            self.assertFalse(h.skip.isEnabled())
+        h.preset_area.setCurrentIndex(h.preset_area.findData(101000))
+        self.press(h.preset_buttons[(101000, 0, 2)])
+        self.assertIn("完整扫图 · 第 3 条", self.gps.get_snapshot().route_name)
+        self.assertTrue(self.gps.get_snapshot().active)
+
+    def test_v102_profiles_reset_windows_and_live_refresh(self):
+        h, db = self.hub, self.db
+        h.select_tab(5)
+        before = db.active_profile_id
+        version = db.state_version
+        with patch("ap_map_overlay.control_hub_window.QInputDialog.getText", return_value=("测试号", True)):
+            self.press(h.create_account)
+        self.assertNotEqual(db.active_profile_id, before)
+        self.assertEqual(h.profile_select.currentText(), "测试号")
+        with patch("ap_map_overlay.control_hub_window.QInputDialog.getText", return_value=("测试号二", True)):
+            self.press(h.rename_account)
+        daily = next(p for p in db.pois_by_area[101000] if p.category == "daily_chest")
+        db.mark_done(daily.id, source="manual_hotkey")
+        h.refresh()
+        self.assertTrue(h.counts["daily_chest"].text().startswith("1 /"))
+        live = self.api(f"/api/live?area_id=101000&known_version={version}")
+        self.assertFalse(live["unchanged"])
+        self.assertEqual(live["profile_name"], "测试号二")
+        self.assertEqual(live["stats"]["group_counts"]["daily_chest"]["done"], 1)
+        # A browser poll can lag behind a desktop switch. Old clicks must not touch the new account.
+        stale = live["profile_revision"] - 1
+        for path, values in (("filters", {"hide_done": True}), ("auto/undo", {}), ("poi/toggle", {"poi_id": daily.id})):
+            with self.assertRaises(HTTPError) as rejected:
+                self.api(f"/api/{path}?profile_revision={stale}", values)
+            self.assertEqual(rejected.exception.code, 409)
+        self.assertTrue(db.is_done(daily.id))
+        self.assertFalse(db.hide_done)
+        target = dict(title="云游窗口", class_name="Chrome_WidgetWin_1", width=1920, height=1080, hwnd=321)
+        with patch.object(DesktopGameWindowCapture, "list_candidate_windows", return_value=[target]):
+            h.capture_mode.setCurrentIndex(1)
+            h.capture_mode.activated[int].emit(1)
+            self.press(h.refresh_windows)
+            h.window_select.activated[int].emit(1)
+        self.assertEqual(db.capture_binding()[:4], ("manual", "云游窗口", "Chrome_WidgetWin_1", 321))
+        path = str(Path(self.temp) / "账号导出.json")
+        with patch("ap_map_overlay.control_hub_window.QFileDialog.getSaveFileName", return_value=(path, "JSON")):
+            self.press(h.export_account)
+        self.assertEqual(json.loads(Path(path).read_bytes())["name"], "测试号二")
+        h.select_tab(1)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            self.press(h.reset_daily)
+        self.assertFalse(db.is_done(daily.id))
+        h.select_tab(5)
+        def choose_new(dialog):
+            dialog.defaultButton().click()
+        with patch("ap_map_overlay.control_hub_window.QFileDialog.getOpenFileName", return_value=(path, "JSON")), \
+             patch.object(QMessageBox, "exec_", choose_new):
+            self.press(h.import_account)
+        self.assertEqual(len(db.list_profiles()), 3)
+        self.assertTrue(db.is_done(daily.id))
+        self.assertEqual(db.capture_target_hwnd, 0)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            self.press(h.delete_account)
+            h.profile_select.activated[int].emit(h.profile_select.findText("测试号二"))
+            self.press(h.delete_account)
+        self.assertEqual(db.active_profile_id, before)
+        self.assertEqual(h.capture_mode.currentData(), "auto")
+        self.assertFalse(h.delete_account.isEnabled())
+        self.assertEqual(self.api("/api/live")["profile_name"], "默认账号")
 
     def test_02_all_switches_bidirectional_and_persistent(self):
         self.hub.select_tab(0)
@@ -181,13 +295,14 @@ class ReleaseHubTests(unittest.TestCase):
         def click_title(text):
             target = next(b for b in self.hub.pages.currentWidget().findChildren(QPushButton) if b.text() == text)
             self.press(target)
-        for title, expected in (("全关", 0), ("全开", 12), ("核心探索", sum(g["default_on"] for g in FILTER_GROUPS))):
+        for title, expected in (("全关", 0), ("全开", sum(g["id"] != "capturable_kibo" for g in FILTER_GROUPS)),
+                                ("核心探索", sum(g["default_on"] for g in FILTER_GROUPS))):
             click_title(title)
             self.assertEqual(len(self.db.active_groups), expected)
         for key, toggle in self.hub.groups.items():
             self.press(toggle)
             self.assertEqual(toggle.isChecked(), key in self.db.active_groups)
-        poi = next(iter(self.db.poi_by_id.values()))
+        poi = next(p for p in self.db.poi_by_id.values() if p.group_id in self.hub.counts)
         self.db.mark_done(poi.id, source="auto_minimap")
         self.hub.refresh()
         self.assertTrue(self.hub.counts[poi.group_id].text().startswith("1 /"))
@@ -217,12 +332,15 @@ class ReleaseHubTests(unittest.TestCase):
         guide = next(b for b in page.findChildren(QPushButton) if b.text() == "网页精细画线 ↗")
         title = next(w for w in page.findChildren(QLabel) if w.text() == "GPS 独立路线")
         main = next(b for b in self.hub.sidebar.findChildren(QPushButton) if b.text() == "打开独立星图")
+        workshop = next(b for b in self.hub.sidebar.findChildren(QPushButton) if b.text() == "路线创意工坊 ↗")
         self.assertEqual(main.toolTip(), "在浏览器打开高清大地图，支持自由缩放、单选预设分段和精细画 GPS 路线（F9）")
         with patch("ap_map_overlay.control_hub_window.QDesktopServices.openUrl") as open_url:
             self.press(guide)
             self.press(main)
+            self.press(workshop)
             self.assertEqual([call.args[0].toString() for call in open_url.call_args_list],
-                             [f"http://127.0.0.1:{self.port}/?guide=gps", f"http://127.0.0.1:{self.port}/"])
+                             [f"http://127.0.0.1:{self.port}/?guide=gps", f"http://127.0.0.1:{self.port}/",
+                              f"http://127.0.0.1:{self.port}/?tab=workshop"])
         self.addCleanup(self.hub.resize, 940, 580)
         for width, height in ((940, 580), (860, 540)):
             self.hub.resize(width, height)
@@ -287,9 +405,9 @@ class ReleaseHubTests(unittest.TestCase):
             self.assertIsNone(cap.match_priority("Other", name))
 
     def test_05_public_text_and_manifest(self):
-        self.assertEqual(app_meta.APP_VERSION, "v1.0.1")
+        self.assertEqual(app_meta.APP_VERSION, "v1.1.0")
         self.assertEqual(app_meta.ENGINE_VERSION, "1.0-d3d11-165hz-desktop")
-        self.assertEqual(app_meta.OVERLAY_TITLE, "星图 v1.0 · 桌面165Hz")
+        self.assertEqual(app_meta.OVERLAY_TITLE, "星图 v1.1 · 桌面165Hz")
         for name in ("ap_map_overlay/control_hub_window.py", "ap_map_overlay/app_meta.py", "run_overlay.py",
                      "ap_map_overlay/gpu_overlay_controller.py", "ap_map_overlay/qt_overlay.py", "README.md",
                      "ap_map_overlay/static/index.html", "ap_map_overlay/static/style.css",
@@ -392,7 +510,10 @@ class ReleaseHubTests(unittest.TestCase):
                 members = [p for p in pois if p.group_id == gid]
                 done = sum(self.db.is_done(p.id) for p in members)
                 self.assertEqual(stats["group_counts"][gid], {"done": done, "total": len(members)})
-                self.assertEqual(self.hub.counts[gid].text(), f"{done:,} / {len(members):,}")
+                if gid == "capturable_kibo":
+                    self.assertNotIn(gid, self.hub.counts)
+                else:
+                    self.assertEqual(self.hub.counts[gid].text(), f"{done:,} / {len(members):,}")
         self.press(chips[0])
         self.assertEqual(chest.text(), "2 / 526")
         self.assertEqual(self.db.stats_summary(), self.db.stats_summary(None))

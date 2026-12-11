@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import heapq
 import json
 import math
@@ -13,6 +13,9 @@ import tempfile
 import threading
 from typing import Any
 from uuid import uuid4
+
+import cv2
+import numpy as np
 
 from .database import MapDatabase, PROJECT_ROOT
 
@@ -194,6 +197,92 @@ class GpsSnapshot:
         }
 
 
+def safe_native_points(area, points):
+    """Project exterior vertices to the closest safe interior near the boundary, in Z7 pixels."""
+    boundary = getattr(area, "boundary_z7", None)
+    if not boundary or not points:
+        return points
+    polygon = np.asarray(boundary, dtype=np.float32)
+    offset = 3072 if area.area_id == 200000 else 0
+    coords = [(x + offset, y + offset) for x, y in points]
+    result = []
+    for i, pt in enumerate(coords):
+        if cv2.pointPolygonTest(polygon, pt, False) > 0:
+            result.append(pt)
+            continue
+        # Project onto finite edges, including the closing edge. At a concave corner
+        # the segment normal alone can point outside, so check an entire ring.
+        edges = np.roll(polygon, -1, axis=0) - polygon
+        denom = (edges * edges).sum(axis=1)
+        along = ((pt - polygon) * edges).sum(axis=1) / np.maximum(denom, 1e-12)
+        feet = polygon + np.clip(along, 0, 1)[:, None] * edges
+        fx, fy = feet[np.argmin(((feet - pt) ** 2).sum(axis=1))]
+        neighbors = result[-1:] + coords[i+1:i+2]
+        fallback = []
+        for radius in (20, 24, 32, 48, 72, 108, 162, 243, 12, 6, 2, 0.5):
+            options = []
+            for j in range(48):
+                angle = math.tau * j / 48
+                p = (float(fx + radius * math.cos(angle)), float(fy + radius * math.sin(angle)))
+                depth = cv2.pointPolygonTest(polygon, p, True)
+                if depth <= 0:
+                    continue
+                gap = min((math.dist(p, n) for n in neighbors), default=math.inf)
+                if depth >= 18 and gap >= 24:
+                    options.append(p)
+                fallback.append((min(depth, gap), p))
+            if options:
+                result.append(min(options, key=lambda p: math.dist(p, pt)))
+                break
+        else:
+            if not fallback:
+                raise ValueError("找不到位于地图边界内的检查点")
+            result.append(max(fallback)[1])
+    return [(x - offset, y - offset) for x, y in result]
+
+
+def _daily_order(chests):
+    """Start at the northernmost chest, then improve the open nearest-neighbor path with 2-opt."""
+    points = sorted(chests, key=lambda p: (p.z7_py, p.z7_px, p.id))
+    if not points:
+        return []
+    def distance(a, b):
+        return math.hypot(a.z7_px - b.z7_px, a.z7_py - b.z7_py)
+    path = [points.pop(0)]
+    while points:
+        nxt = min(points, key=lambda p: distance(path[-1], p))
+        points.remove(nxt)
+        path.append(nxt)
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(path) - 1):
+            for j in range(i + 1, len(path)):
+                # Only the two edges flanking a reversal change length. Ends are free.
+                delta = 0.0
+                if i:
+                    delta += distance(path[i-1], path[j]) - distance(path[i-1], path[i])
+                if j + 1 < len(path):
+                    delta += distance(path[i], path[j+1]) - distance(path[j], path[j+1])
+                if delta < -1e-7:
+                    path[i:j+1] = reversed(path[i:j+1])
+                    changed = True
+    return path
+
+
+def daily_route(area, chests) -> dict:
+    path = _daily_order(chests)
+    points = safe_native_points(area, [(p.native_px, p.native_py) for p in path])
+    offset = 3072 if area.area_id == 200000 else 0
+    return {
+        "id": f"daily_chest_{area.area_id}", "name": "每日宝箱 · 扫图路线",
+        "author": "星图", "description": "按每日宝箱真实坐标规划，北京时间 04:00 刷新",
+        "strokes": [{"id": "daily_chest", "label": area.name, "color": "#F7D174",
+                     "points_native": points, "points_z7": [[x + offset, y + offset] for x, y in points],
+                     "poi_ids": [p.id for p in path]}],
+    }
+
+
 def _preset_vertices(route: dict, limit: int) -> list[tuple[float, float, str]]:
     """Budgeted Douglas-Peucker. Never interpolate across a stroke boundary."""
     vertices: list[tuple[float, float, str]] = []
@@ -275,16 +364,205 @@ def _clip_segment(
     return ax + enter * ux, ay + enter * uy, ax + leave * ux, ay + leave * uy
 
 
+_Point = tuple[float, float]
+_LANE_HALF_M = 20.0
+_LANE_LEAD_M = 100.0
+_LANE_MITER_LIMIT = 1.6
+
+
+def _offset_border(points: list[_Point], half: float):
+    """Offset in native pixels. Bevel sharp/short joins and split a near U-turn into two runs."""
+    directions, lengths, starts, ends = [], [], [], []
+    for (ax, ay), (bx, by) in zip(points, points[1:]):
+        length = math.hypot(bx - ax, by - ay)
+        dx, dy = (bx - ax) / length, (by - ay) / length
+        directions.append((dx, dy))
+        lengths.append(length)
+        starts.append((ax - dy * half, ay + dx * half))
+        ends.append((bx - dy * half, by + dx * half))
+
+    bevels = set()
+    for i in range(1, len(directions)):
+        ux, uy = directions[i - 1]
+        vx, vy = directions[i]
+        dot = max(-1.0, min(1.0, ux * vx + uy * vy))
+        if dot <= -1.0 + 1e-12:
+            continue  # At a reversal the two sides exchange places. Never connect across the axis.
+        miter = math.sqrt(2.0 / (1.0 + dot))
+        shift = abs(half) * math.sqrt((1.0 - dot) / (1.0 + dot))
+        short_leg = min(lengths[i - 1], lengths[i])
+        if miter > _LANE_MITER_LIMIT or shift > short_leg * 0.5:
+            if half * (ux * vy - uy * vx) <= 0:
+                if dot >= -0.90:
+                    bevels.add(i)
+                continue
+            # Trim intersecting inner edges where they meet. A bevel here would
+            # join across the leg and draw a loop inside a tight switchback.
+            if shift >= short_leg:
+                continue
+        x, y = points[i]
+        factor = half / (1.0 + dot)
+        ends[i - 1] = starts[i] = (x - (uy + vy) * factor, y + (ux + vx) * factor)
+
+    along = 0.0
+    for i, (start, end) in enumerate(zip(starts, ends)):
+        if i in bevels:
+            yield (*ends[i - 1], *start, along)
+            along += math.dist(ends[i - 1], start)
+        ux, uy = directions[i]
+        if (end[0] - start[0]) * ux + (end[1] - start[1]) * uy > 0:
+            yield (*start, *end, along)
+            along += math.dist(start, end)
+
+
+@dataclass(frozen=True, slots=True)
+class _MinimapLane:
+    axis: tuple[_Point, ...]  # World metres, also used for the return marker.
+    borders: tuple[tuple[float, float, float, float, float], ...]  # Native pixels + dash phase.
+
+    @classmethod
+    def build(cls, state: GpsSnapshot, player: _Point, proj, heading_deg: float = 0.0) -> _MinimapLane:
+        points = []
+        for wp in state.waypoints[:state.active_idx + 3]:
+            point = (wp.world_x, wp.world_z)
+            if not points or math.dist(points[-1], point) > 1e-6:
+                points.append(point)
+        x, z = points[0]
+        if len(points) == 1:
+            # Lock the first approach bearing. Re-aiming at the player on every fix
+            # would make it impossible to leave a one-stop lane.
+            dx, dz = x - player[0], z - player[1]
+            distance = math.hypot(dx, dz)
+            if distance:
+                ux, uz = dx / distance, dz / distance
+            else:
+                # The HUD bearing is clockwise from native map north, including rotated areas.
+                heading = heading_deg if math.isfinite(heading_deg) else 0.0
+                bearing = math.radians(heading - proj.rotation_deg)
+                ux, uz = math.sin(bearing), math.cos(bearing)
+            lead = max(_LANE_LEAD_M, distance + _LANE_HALF_M)
+            points = [(x - lead * ux, z - lead * uz), (x + _LANE_LEAD_M * ux, z + _LANE_LEAD_M * uz)]
+        elif state.active_idx == 0:
+            bx, bz = points[1]
+            factor = _LANE_LEAD_M / math.hypot(bx - x, bz - z)
+            points.insert(0, (x - (bx - x) * factor, z - (bz - z) * factor))
+        native = [proj.world_to_pixel(*point) for point in points]
+        half = _LANE_HALF_M * proj.scale
+        return cls(tuple(points), tuple(edge for width in (half, -half) for edge in _offset_border(native, width)))
+
+    def distance(self, point: _Point) -> float:
+        x, z = point
+        best = math.inf
+        for (ax, az), (bx, bz) in zip(self.axis, self.axis[1:]):
+            dx, dz = bx - ax, bz - az
+            t = max(0.0, min(1.0, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz)))
+            best = min(best, (x - ax - t * dx) ** 2 + (z - az - t * dz) ** 2)
+        return math.sqrt(best)
+
+    def crossing(self, inside: _Point, outside: _Point) -> _Point:
+        # A bracketed crossing also works at a corner or the round end of a finite segment.
+        for _ in range(32):
+            mid = ((inside[0] + outside[0]) * 0.5, (inside[1] + outside[1]) * 0.5)
+            if self.distance(mid) <= _LANE_HALF_M:
+                inside = mid
+            else:
+                outside = mid
+        return inside
+
+    def dashes(self, px, py, scale, cx, cy, radius, unit):
+        dash, period = 6.5 * unit, 11.0 * unit
+        # Leave room for the SDF capsule's dark stroke and antialias fringe at both ends.
+        ink_radius = radius - (1.18 * unit + 0.65)
+        result = []
+        for ax, ay, bx, by, along in self.borders:
+            sx, sy = (ax - px) * scale, (ay - py) * scale
+            ex, ey = (bx - px) * scale, (by - py) * scale
+            clipped = _clip_segment(sx, sy, ex, ey, ink_radius) if ink_radius > 0 else None
+            if clipped is None:
+                continue
+            x0, y0, x1, y1 = clipped
+            length = math.hypot(x1 - x0, y1 - y0)
+            if length < 1e-7:
+                continue
+            ux, uy = (x1 - x0) / length, (y1 - y0) / length
+            # Anchor the pattern to the route, including invisible portions before the disc.
+            start = -((along * scale + math.hypot(x0 - sx, y0 - sy)) % period)
+            while start < length:
+                lo, hi = max(0.0, start), min(length, start + dash)
+                if hi > lo:
+                    result.append((cx + x0 + ux * lo, cy + y0 + uy * lo,
+                                   cx + x0 + ux * hi, cy + y0 + uy * hi))
+                start += period
+        return result
+
+
 class GpsNavigator:
     """Publish immutable revisions. Only a successful route change increments gps_version."""
 
     def __init__(self, db: MapDatabase, gps_state_file: Path | None = PROJECT_ROOT / "state" / "gps_route.json"):
         self._db = db
+        if isinstance(db, MapDatabase):
+            db.register_navigation_routes()
         self._path = Path(gps_state_file) if gps_state_file is not None else None
         self._lock = threading.RLock()
         self._state = self._load()
         self._min_seen_dist_m = math.inf
         self._last_player: tuple[float, float] | None = None
+        self._lane_context = None
+        self._reset_lane()
+
+    def _reset_lane(self) -> None:
+        self._lane: _MinimapLane | None = None
+        self._lane_inside: _Point | None = None
+        self._lane_crossing: _Point | None = None
+        self._lane_exit_marker: tuple[int, float, float] | None = None
+        self._lane_exit_far = False
+
+    def _sync_lane_settings(self) -> bool:
+        context = getattr(self._db, "minimap_lane_context", None)
+        if context is None:
+            # Data-only GPS clients predating the lane option keep the legacy target-only contract.
+            context = (getattr(self._db, "minimap_lane_enabled", False), 0)
+        if context != self._lane_context:
+            self._reset_lane()
+            self._lane_context = context
+        return context[0]
+
+    @property
+    def lane_exit_marker(self) -> tuple[int, float, float] | None:
+        with self._lock:
+            self._sync_lane_settings()
+            return self._lane_exit_marker
+
+    def _current_lane(self, state: GpsSnapshot, player: _Point, heading_deg: float = 0.0) -> _MinimapLane:
+        if self._lane is None:
+            self._lane = _MinimapLane.build(state, player, self._db.areas[state.active_area_id].projection, heading_deg)
+        return self._lane
+
+    def _observe_lane(self, state: GpsSnapshot, player: _Point) -> None:
+        if not self._sync_lane_settings():
+            return
+        lane = self._current_lane(state, player)
+        distance = lane.distance(player)
+        inside = distance <= _LANE_HALF_M
+        if inside:
+            self._lane_inside, self._lane_crossing = player, None
+        elif self._lane_inside is not None:
+            if self._lane_crossing is None:
+                self._lane_crossing = lane.crossing(self._lane_inside, player)
+            if distance > _LANE_HALF_M + 4.0:
+                self._lane_exit_marker = (state.active_area_id, *self._lane_crossing)
+                self._lane_exit_far = False
+                self._lane_inside = self._lane_crossing = None
+
+        if self._lane_exit_marker is not None:
+            gap = math.dist(player, self._lane_exit_marker[1:])
+            # Count the departure fix too: a single fix can jump well past the boundary.
+            if gap >= 14.0:
+                self._lane_exit_far = True
+            if (inside and (gap <= 10.0 or gap > 28.0)) or (self._lane_exit_far and gap <= 9.0):
+                self._lane_exit_marker = None
+                self._lane_exit_far = False
 
     def _load(self) -> GpsSnapshot:
         if self._path is None:
@@ -335,9 +613,25 @@ class GpsNavigator:
                     for row in sr_raw["waypoints"]
                 )
                 saved_list.append(GpsSavedRoute(sr_id, sr_name, sr_area, sr_idx, sr_pts))
+            # Repair saved v1.0.1 presets too. Never relocate a hand-drawn route.
+            points = self._repair_preset(route_name, points)
+            saved_list = [replace(r, waypoints=self._repair_preset(r.name, r.waypoints)) for r in saved_list]
             return GpsSnapshot(version, area, idx, points, route_id, route_name, tuple(saved_list))
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"Invalid GPS state file {self._path}: {exc}") from exc
+
+    def _repair_preset(self, name, points):
+        if not points or not name.startswith("预设·"):
+            return points
+        area = self._db.areas[points[0].area_id]
+        fixed = safe_native_points(area, [(p.npx, p.npy) for p in points])
+        if all((p.npx, p.npy) == xy for p, xy in zip(points, fixed)):
+            return points
+        out = []
+        for point, (x, y) in zip(points, fixed):
+            wx, wz = area.projection.pixel_to_world(x, y)
+            out.append(replace(point, world_x=wx, world_z=wz, native_px=x, native_py=y))
+        return tuple(out)
 
     def _next_route_identity(self, state: GpsSnapshot, custom_name: str = "") -> tuple[str, str]:
         used_ids = {sr.route_id for sr in state.saved_routes}
@@ -386,6 +680,12 @@ class GpsNavigator:
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
         self._state = new
+        if new.route_id != old.route_id or new.active_idx != old.active_idx or new.target != old.target:
+            self._reset_lane()
+        elif new.waypoints is not old.waypoints and new.waypoints[:idx + 3] != old.waypoints[:idx + 3]:
+            # Editing the preview invalidates its geometry and pending crossing, but a
+            # recorded departure still identifies the place left on this same route.
+            self._lane = self._lane_inside = self._lane_crossing = None
         if old.target != new.target:
             self._reset_approach()
         return new
@@ -444,8 +744,11 @@ class GpsNavigator:
             nearest = None
             best = snap_poi_radius_px
             act_groups = getattr(self._db, "active_groups", None) if visible_only else None
+            selected = set(getattr(self._db, "selected_kibo_species", ())) if visible_only else set()
             for poi in self._db.pois_by_area.get(area_id, ()):
                 if act_groups is not None and hasattr(poi, "group_id") and poi.group_id not in act_groups:
+                    continue
+                if selected and getattr(poi, "species", ()) and poi.habitat_species(selected) is None:
                     continue
                 distance = math.hypot(poi.native_px - native_px, poi.native_py - native_py)
                 if distance <= best and (nearest is None or distance < best) and not self._db.is_done(poi.id):
@@ -498,6 +801,13 @@ class GpsNavigator:
     def clear(self) -> None:
         self.clear_route()
 
+    def skip_current_waypoint(self) -> GpsSnapshot | None:
+        with self._lock:
+            state = self._state
+            if not state.active:
+                return None
+            return self._publish(state.waypoints, state.active_idx + 1)
+
     def restart_route(self) -> bool:
         """Reset current route back to Checkpoint #1 (`active_idx = 0`) so a completed or mid-run route replays cleanly."""
         with self._lock:
@@ -508,6 +818,7 @@ class GpsNavigator:
                 self._publish(state.waypoints, 0)
             else:
                 self._reset_approach()
+                self._reset_lane()
             return True
 
     def start_new_route(self, name: str = "") -> GpsSnapshot:
@@ -607,6 +918,12 @@ class GpsNavigator:
                 self._publish(state.waypoints, idx)
             return True
 
+    def load_preset_route(self, area_id: int, route_index: int, stroke_index: int | None = None) -> GpsSnapshot:
+        routes = self._db.routes_by_area.get(area_id, [])
+        if type(route_index) is not int or not 0 <= route_index < len(routes):
+            raise IndexError("预设路线编号超出范围")
+        return self.load_from_preset_route(area_id, routes[route_index], stroke_index=stroke_index)
+
     def load_from_preset_route(
         self, area_id: int, route_dict: dict, max_points: int = 60, *, stroke_index: int | None = None
     ) -> GpsSnapshot:
@@ -636,9 +953,13 @@ class GpsNavigator:
             # Legacy whole-route callers can explicitly request a different sampling budget.
             if existing is None or (stroke_index is None and max_points != 60):
                 vertices = _preset_vertices(route_dict, max_points)
-                if vertices != [(p.npx, p.npy, p.label) for p in points]:
-                    points = tuple(GpsWaypoint(uuid4().hex, area_id, *proj.pixel_to_world(x, y), x, y, label)
-                                   for x, y, label in vertices)
+                ids = {tuple(xy): pid for st in route_dict["strokes"]
+                       for xy, pid in zip(st["points_native"], st.get("poi_ids", ()))}
+                fixed = safe_native_points(self._db.areas[area_id], [(x, y) for x, y, _ in vertices])
+                resolved = [(x, y, label, ids.get((ox, oy))) for (ox, oy, label), (x, y) in zip(vertices, fixed)]
+                if resolved != [(p.npx, p.npy, p.label, p.poi_id) for p in points]:
+                    points = tuple(GpsWaypoint(uuid4().hex, area_id, *proj.pixel_to_world(x, y), x, y, label, pid)
+                                   for x, y, label, pid in resolved)
             if existing is state:
                 if points is not state.waypoints:
                     return self._publish(points, 0)
@@ -668,9 +989,11 @@ class GpsNavigator:
             wp = state.target
             if wp is None or area_id != state.active_area_id:
                 self._reset_approach()
+                self._reset_lane()
                 return None
             if not (math.isfinite(player_wx) and math.isfinite(player_wz)):
                 self._reset_approach()
+                self._lane_inside = self._lane_crossing = None
                 return None
             if not math.isfinite(arrive_radius_m) or arrive_radius_m < 0:
                 raise ValueError("Arrival radius must be finite and non-negative")
@@ -695,11 +1018,13 @@ class GpsNavigator:
                     and distance > previous_distance and next_distance < previous_next_distance
                 )
             if not reached:
+                self._observe_lane(state, (player_wx, player_wz))
                 self._min_seen_dist_m = min(distance, self._min_seen_dist_m)
                 self._last_player = player_wx, player_wz
                 return None
             new = self._publish(state.waypoints, idx + 1)
             if new.target is not None:
+                self._observe_lane(new, (player_wx, player_wz))
                 # Closely spaced checkpoints can share an approach sample. Emit just one event per fix.
                 self._min_seen_dist_m = math.hypot(player_wx - new.target.world_x, player_wz - new.target.world_z)
                 self._last_player = player_wx, player_wz
@@ -723,13 +1048,26 @@ class GpsNavigator:
         mm_px_per_native: float | None = None,
         minimap_center: tuple[float, float] | None = None,
         minimap_scale: float | None = None,
+        player_heading_deg: float = 0.0,
     ) -> dict | None:
-        """Raw target is a center-relative offset. Clipped target and segment are viewport coordinates."""
-        state = self.get_snapshot()
-        wp = state.target
-        if (wp is None or state.active_area_id != area_id or vw <= 0 or vh <= 0
-                or not all(math.isfinite(v) for v in (vw, vh, player_wx, player_wz))):
+        """Raw target is center-relative. All drawable points and dashes use viewport coordinates.
+
+        A completed lane-enabled route may return numbered ghosts with has_target=False.
+        """
+        if vw <= 0 or vh <= 0 or not all(math.isfinite(v) for v in (vw, vh, player_wx, player_wz)):
             return None
+        with self._lock:
+            state = self._state
+            if state.active_area_id != area_id or not state.waypoints:
+                self._reset_lane()
+                return None
+            enabled = self._sync_lane_settings()
+            ghost_enabled = hasattr(self._db, "minimap_lane_enabled") or hasattr(self._db, "minimap_lane_context")
+            wp = state.target
+            if wp is None and not ghost_enabled:
+                return None
+            lane = self._current_lane(state, (player_wx, player_wz), player_heading_deg) if enabled and wp is not None else None
+            marker = self._lane_exit_marker
         proj = self._db.areas[area_id].projection
         height_scale = float(minimap_scale) if (minimap_scale is not None and minimap_scale > 0) else (vh / 1080.0)
         scale = (height_scale / (0.58 * proj.scale)) if mm_px_per_native is None else mm_px_per_native
@@ -741,7 +1079,29 @@ class GpsNavigator:
             cx, cy = 145.5 * vw / 1920.0, 123.5 * height_scale
         radius = 85.0 * height_scale
         px, py = proj.world_to_pixel(player_wx, player_wz)
-        tx, ty = (wp.native_px - px) * scale, (wp.native_py - py) * scale
+        ghosts, upcoming = [], []
+        exit_xy = exit_rim = None
+        if ghost_enabled:
+            for i, point in enumerate(state.waypoints[:state.active_idx]):
+                dx, dy = (point.native_px - px) * scale, (point.native_py - py) * scale
+                if math.hypot(dx, dy) <= radius:
+                    ghosts.append((i + 1, cx + dx, cy + dy))
+        if enabled:
+            for i, point in enumerate(state.waypoints[state.active_idx + 1:state.active_idx + 3], state.active_idx + 1):
+                dx, dy = (point.native_px - px) * scale, (point.native_py - py) * scale
+                if math.hypot(dx, dy) <= radius:
+                    upcoming.append((i + 1, cx + dx, cy + dy))
+            if marker is not None and marker[0] == area_id:
+                mx, my = proj.world_to_pixel(*marker[1:])
+                dx, dy = (mx - px) * scale, (my - py) * scale
+                gap_px = math.hypot(dx, dy)
+                if gap_px <= radius:
+                    exit_xy = (cx + dx, cy + dy)
+                elif math.dist((player_wx, player_wz), marker[1:]) <= 220.0:
+                    exit_rim = (cx + dx * radius / gap_px, cy + dy * radius / gap_px)
+        if wp is None and not ghosts:
+            return None
+        tx, ty = ((wp.native_px - px) * scale, (wp.native_py - py) * scale) if wp is not None else (0.0, 0.0)
         length = math.hypot(tx, ty)
         ux, uy = (tx / length, ty / length) if length else (0.0, 0.0)
         segment = None
@@ -754,8 +1114,12 @@ class GpsNavigator:
         return {
             "cx": cx, "cy": cy, "r_clip": radius, "tx_raw": tx, "ty_raw": ty,
             "tx_clip": cx + ux * min(length, radius), "ty_clip": cy + uy * min(length, radius),
-            "in_disc": length <= radius, "dir_x": ux, "dir_y": uy,
-            "dist_m": math.hypot(wp.world_x - player_wx, wp.world_z - player_wz),
-            "active_index": state.active_idx + 1, "total_count": len(state.waypoints),
-            "label": wp.label, "next_segment": segment,
+            "in_disc": wp is not None and length <= radius, "dir_x": ux, "dir_y": uy,
+            "dist_m": math.hypot(wp.world_x - player_wx, wp.world_z - player_wz) if wp is not None else 0.0,
+            "active_index": state.active_idx + 1 if wp is not None else None, "total_count": len(state.waypoints),
+            "label": wp.label if wp is not None else "", "next_segment": segment, "has_target": wp is not None,
+            "lane_half_width_px": _LANE_HALF_M * proj.scale * scale,
+            "lane_dashes": lane.dashes(px, py, scale, cx, cy, radius, height_scale) if lane else [],
+            "minimap_ghost": ghosts, "minimap_upcoming": upcoming,
+            "lane_exit_marker": exit_xy, "lane_exit_rim": exit_rim,
         }

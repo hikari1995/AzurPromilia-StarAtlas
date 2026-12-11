@@ -264,7 +264,7 @@ class TestGpsNavigator(unittest.TestCase):
                         if route["name"] == "新芽山谷 · 完整扫图（3 条）":
                             self.assertEqual(snap.route_name, f"预设·新芽山谷·完整扫图 · 第 {label} 条")
                         tested += 1
-        self.assertEqual(tested, 40)
+        self.assertEqual(tested, 43)  # 40 stored strokes plus the three daily runs
 
     def test_reimport_reuses_active_and_saved_stroke_atomically_after_reload(self):
         route = {"name": "巡航", "strokes": [
@@ -310,7 +310,7 @@ class TestGpsNavigator(unittest.TestCase):
         self.assertEqual(json.loads(initial_progress)["done_map"], {})
         nav = GpsNavigator(db, self.path)
         routes = [(aid, r) for aid, group in db.routes_by_area.items() for r in group]
-        self.assertEqual(len(routes), 7)
+        self.assertEqual(len(routes), 10)
         for aid, route in routes:
             with self.subTest(route=route["name"]):
                 state = nav.load_from_preset_route(aid, route)

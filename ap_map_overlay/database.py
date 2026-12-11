@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter
+from collections.abc import Collection
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import gzip
 import json
@@ -19,8 +22,10 @@ from typing import Any
 import numpy as np
 
 import logging
-from . import diagnostics
-from .app_meta import resource_root, state_dir
+from . import diagnostics, profiles
+from .hotkeys import DEFAULT_HOTKEYS, validate_hotkeys
+from .profiles import daily_reset_key
+from .app_meta import APP_VERSION, STATIC_DIR, resource_root, state_dir
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +33,7 @@ STATE_DIR = state_dir()
 PROJECT_ROOT = STATE_DIR.parent
 RAW_APBM_DIR = resource_root() / "raw_apbm"
 NATIVE_ATLAS_DIR = resource_root() / "native_atlas"
+KIBO_PIXEL_DIR = STATIC_DIR / "assets" / "kibo_pixels"
 
 AREA_KEY_TO_ID = {
     "xysg": 100000,
@@ -86,6 +92,15 @@ FILTER_GROUPS: list[dict[str, Any]] = [
         "default_on": True,
         "auto_verify_supported": True,
         "categories": ["chest"],
+    },
+    {
+        "id": "daily_chest",
+        "label": "每日宝箱(候选)",
+        "color": "#F7D174",
+        "icon": "game/mapnode_firstchest.png",
+        "default_on": False,
+        "auto_verify_supported": False,
+        "categories": ["daily_chest"],
     },
     {
         "id": "astraxiom",
@@ -154,7 +169,6 @@ FILTER_GROUPS: list[dict[str, Any]] = [
             "reading",
             "viewpoint",
             "photo_spot",
-            "daily_chest",
         ],
     },
     {
@@ -258,6 +272,28 @@ class PoiEntry:
     tier: str       # "boss_god" | "boss" | "gold" | "silver" | "normal"
     subtitle: str
     icon_rel: str
+    species: tuple[str, ...] = ()
+
+    def habitat_species(self, selected: Collection[str]) -> str | None:
+        if selected:
+            return next((name for name in self.species if name in selected), None)
+        return self.species[0] if self.species else None
+
+
+def split_kibo_species(name: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(s.strip() for s in re.split(r"[、,，/+]+", name) if s.strip()))
+
+
+def _kibo_species_info(name: str, record: dict) -> dict:
+    filename = record.get("file", "")
+    pixel = (filename if isinstance(filename, str) and re.fullmatch(r"[0-9]+\.png", filename)
+             and (KIBO_PIXEL_DIR / filename).is_file() else None)
+    fallback = "game/mapnode_500933.png" if name == "黄羽阿尔比" else "kibo.png"
+    if name == "黄羽阿尔比" and not (RAW_APBM_DIR / "maps/poi/icons" / fallback).is_file():
+        fallback = "kibo.png"
+    return dict(name=name, pixel_file=pixel,
+                icon_url=f"/static/assets/kibo_pixels/{pixel}" if pixel else f"/assets/icon/{fallback}",
+                e1=record.get("e1", ""), e2=record.get("e2", ""), no=record.get("no", ""))
 
 
 def _clean_poi_name(category: str, raw_name: str, cat_label: str) -> str:
@@ -382,6 +418,8 @@ class MapDatabase:
         self._lock = threading.RLock()
         self.areas: dict[int, AreaAtlas] = {}
         self.pois_by_area: dict[int, list[PoiEntry]] = {}
+        self.kibo_species_by_area: dict[int, list[dict]] = {}
+        self._kibo_species: dict[str, dict] = {}
         self.poi_by_id: dict[str, PoiEntry] = {}
         self.auto_verify_pois_by_area: dict[int, list[PoiEntry]] = {}
         self.routes_by_area: dict[int, list[dict[str, Any]]] = {}
@@ -391,15 +429,24 @@ class MapDatabase:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
         else:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
-            self.state_file = STATE_DIR / "user_progress.json"
+            current, old = STATE_DIR / "user_progress.json", STATE_DIR / "progress.json"
+            self.state_file = current if current.exists() or not old.exists() else old
 
         self.done_map: dict[str, dict[str, Any]] = {}
         self.verified_undone: dict[str, float] = {}
         self.auto_history: list[dict[str, Any]] = []
         self.active_groups: set[str] = {g["id"] for g in FILTER_GROUPS if g["default_on"]}
+        self.selected_kibo_species: list[str] = []
         self.overlay_enabled = True
         self.overlay_bigmap_enabled = True
         self.overlay_minimap_gps_enabled = True
+        self.minimap_lane_enabled = True
+        self.minimap_lane_opacity: float = profiles.DEFAULT_LANE_OPACITY
+        self._lane_opacity_pending = False
+        self.minimap_lane_context = (True, 0)  # Committed visibility and reset generation for GPS readers.
+        self.star_compass_enabled = True
+        self.special_kibo_radar_enabled = True
+        self.compass_revision = 0  # Invalidate pending detections even across a rapid off/on.
         self.show_routes: bool = False
         self.hide_done: bool = False
         self.auto_verify_kibo_puzzle: bool = True
@@ -409,13 +456,26 @@ class MapDatabase:
         self.debug_attach_crops = False
         self.auto_check_update = True
         self.install_id = ""
+        self.last_seen_version = ""
         self.search_query: str = ""
+        self.hotkey_mark_nearest, self.hotkey_undo_mark, self.hotkey_skip_gps = DEFAULT_HOTKEYS.values()
+        self.capture_mode = "auto"
+        self.capture_target_title = self.capture_target_class = ""
+        self.capture_target_hwnd = 0  # Valid only for the current Windows session.
+        self._defaults = self.get_filter_state()
+        self.daily_chest_reset_key = daily_reset_key()
+        self._next_reset_check = 0.0
+        self.active_profile_id = "default"
+        self._names = {"default": "默认账号"}
+        self._inactive: dict[str, dict[str, Any]] = {}
+        self.profile_revision = 0
         self._state_version: int = 1
         self._visible_cache: dict[int, tuple[int, list[dict[str, Any]], np.ndarray, np.ndarray]] = {}
         self._stats_cache: dict[int | None, tuple[int, dict[str, Any]]] = {}
 
         self._load_areas()
         self._load_pois()
+        self._daily_ids = {p.id for p in self.poi_by_id.values() if p.category == "daily_chest"}
         self._load_routes()
         self._load_or_init_progress()
         diagnostics.sync_settings(self)
@@ -481,6 +541,8 @@ class MapDatabase:
 
     def _load_pois(self) -> None:
         poi_dir = RAW_APBM_DIR / "maps" / "poi"
+        manifest = KIBO_PIXEL_DIR / "manifest.json"
+        records = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
         for aid in (100000, 101000, 200000):
             js_path = poi_dir / f"tc-{aid}.js"
             if not js_path.exists() or aid not in self.areas:
@@ -493,6 +555,7 @@ class MapDatabase:
             proj = self.areas[aid].projection
             area_list: list[PoiEntry] = []
             auto_list: list[PoiEntry] = []
+            species_counts: Counter[str] = Counter()
 
             for pt in payload.get("points", []):
                 cat = str(pt.get("category") or "")
@@ -515,6 +578,8 @@ class MapDatabase:
                 name = _clean_poi_name(cat, raw_name, cat_label)
                 icon_rel, tier = _resolve_icon_and_tier(cat, gid, name, pt)
                 subtitle = _extract_subtitle(pt)
+                species = split_kibo_species(name) if gid == "capturable_kibo" else ()
+                species_counts.update(species)
 
                 entry = PoiEntry(
                     id=pid,
@@ -533,6 +598,7 @@ class MapDatabase:
                     tier=tier,
                     subtitle=subtitle,
                     icon_rel=icon_rel,
+                    species=species,
                 )
                 area_list.append(entry)
                 if cat in (
@@ -551,8 +617,16 @@ class MapDatabase:
             self.pois_by_area[aid] = area_list
             self.poi_by_id.update((poi.id, poi) for poi in area_list)
             self.auto_verify_pois_by_area[aid] = auto_list
+            for species_name in species_counts:
+                if species_name not in self._kibo_species:
+                    self._kibo_species[species_name] = _kibo_species_info(species_name, records.get(species_name, {}))
+            self.kibo_species_by_area[aid] = [
+                dict(self._kibo_species[s], count=n)
+                for s, n in sorted(species_counts.items(), key=lambda item: (-item[1], item[0]))
+            ]
 
     def _load_routes(self) -> None:
+        from .gps_router import safe_native_points
         rt_dir = RAW_APBM_DIR / "assets" / "routes"
         if not rt_dir.exists():
             return
@@ -570,12 +644,14 @@ class MapDatabase:
                         pts_native.append([float(zx) - 3072.0, float(zy) - 3072.0])
                     else:
                         pts_native.append([float(zx), float(zy)])
+                pts_native = safe_native_points(self.areas[aid], pts_native)
+                offset = 3072 if aid == 200000 else 0
                 strokes_out.append({
                     "id": st.get("id", ""),
                     "color": st.get("color", "#E5B85C"),
                     "label": st.get("label", ""),
                     "points_native": pts_native,
-                    "points_z7": st.get("points", []),
+                    "points_z7": [[x + offset, y + offset] for x, y in pts_native],
                 })
             self.routes_by_area.setdefault(aid, []).append({
                 "id": fn.stem,
@@ -585,85 +661,321 @@ class MapDatabase:
                 "strokes": strokes_out,
             })
 
+    def register_navigation_routes(self) -> None:
+        """Add runtime GPS presets once, keeping the offline asset manifest file-only."""
+        from .gps_router import daily_route
+        with self._lock:
+            for aid, pois in self.pois_by_area.items():
+                routes = self.routes_by_area.setdefault(aid, [])
+                if any(r["id"] == f"daily_chest_{aid}" for r in routes):
+                    continue
+                chests = [p for p in pois if p.category == "daily_chest"]
+                if chests:
+                    routes.append(daily_route(self.areas[aid], chests))
+
+    def _active_data(self) -> dict:
+        return dict(self.get_filter_state(), done_map=self.done_map, verified_undone=self.verified_undone,
+                    auto_history=self.auto_history[-200:], daily_chest_reset_key=self.daily_chest_reset_key)
+
+    def _prepare_profile(self, saved: dict) -> dict:
+        """Upgrade old single-account saves in memory, without sharing collections across accounts."""
+        data = {k: saved.get(k, v) for k, v in self._defaults.items()}
+        try:
+            data["minimap_lane_opacity"] = profiles.lane_opacity(data["minimap_lane_opacity"])
+        except (ValueError, OverflowError):
+            data["minimap_lane_opacity"] = profiles.DEFAULT_LANE_OPACITY
+        for k, default in self._defaults.items():
+            if type(data[k]) is not type(default):
+                data[k] = default
+        try:
+            data.update(validate_hotkeys(data))
+        except ValueError:
+            data.update(DEFAULT_HOTKEYS)
+        try:
+            data.update(profiles.capture_settings(data))
+        except ValueError:
+            data.update(profiles.capture_settings({}))
+        groups = set(data["active_groups"])
+        if "daily_chest_reset_key" not in saved and "explore_misc" in groups:
+            groups.add("daily_chest")  # Preserve the old refresh-point visibility on upgrade.
+        data["active_groups"] = sorted(groups.intersection(GROUP_META))
+        # A local save can outlive an installed region or data pack.
+        data["selected_kibo_species"] = self._validate_species(data["selected_kibo_species"], require_known=False)
+        done = saved.get("done_map", {})
+        undone = saved.get("verified_undone", {})
+        history = saved.get("auto_history", [])
+        if (not isinstance(done, dict) or not all(isinstance(r, dict) for r in done.values())
+                or not isinstance(undone, dict) or not isinstance(history, list)
+                or not all(isinstance(r, dict) for r in history)):
+            raise ValueError("探索记录格式异常")
+        data.update(done_map=done, verified_undone={k: float(v) for k, v in undone.items()},
+                    auto_history=history[-200:], daily_chest_reset_key=daily_reset_key())
+        old_key = saved.get("daily_chest_reset_key")
+        if old_key and old_key != data["daily_chest_reset_key"]:
+            self._remove_daily(data)
+        return data
+
+    def _apply_profile(self, data: dict) -> None:
+        for k in self._defaults:
+            setattr(self, k, set(data[k]) if k == "active_groups" else data[k])
+        self.capture_target_hwnd = 0
+        self.done_map = data["done_map"]
+        self.verified_undone = data["verified_undone"]
+        self.auto_history = data["auto_history"]
+        self.daily_chest_reset_key = data["daily_chest_reset_key"]
+        self._publish_minimap_lane_setting()
+
+    def _publish_minimap_lane_setting(self) -> None:
+        enabled = self.overlay_enabled and self.overlay_minimap_gps_enabled and self.minimap_lane_enabled
+        self.minimap_lane_context = enabled, self.minimap_lane_context[1] + 1
+
     def _load_or_init_progress(self) -> None:
         backup = self.state_file.with_suffix(".bak")
-        settings = {}
+        saved = {}
         for candidate in (self.state_file, backup):
-            if candidate.exists():
-                try:
-                    saved = json.loads(candidate.read_text(encoding="utf-8"))
-                    self.done_map = saved.get("done_map", {})
-                    self.verified_undone = {k: float(v) for k, v in saved.get("verified_undone", {}).items()}
-                    self.auto_history = saved.get("auto_history", [])
-                    if "active_groups" in saved:
-                        self.active_groups = set(saved["active_groups"])
-                    for key in ("overlay_enabled", "overlay_bigmap_enabled", "overlay_minimap_gps_enabled"):
-                        setattr(self, key, bool(saved.get(key, True)))
-                    self.debug_verbose_log = saved.get("debug_verbose_log") is True
-                    self.debug_attach_crops = saved.get("debug_attach_crops") is True
-                    self.search_query = str(saved.get("search_query", ""))
-                    self.show_routes = bool(saved.get("show_routes", False))
-                    self.hide_done = bool(saved.get("hide_done", False))
-                    self.auto_verify_kibo_puzzle = bool(saved.get("auto_verify_kibo_puzzle", True))
-                    self.auto_verify_chest_wumi = bool(saved.get("auto_verify_chest_wumi", True))
-                    self.auto_verify_astraxiom = bool(saved.get("auto_verify_astraxiom", False))
-                    self.auto_check_update = saved.get("auto_check_update", True) is True
-                    stored_id = saved.get("install_id")
-                    if isinstance(stored_id, str) and re.fullmatch(r"[0-9a-f]{32}", stored_id):
-                        self.install_id = stored_id
-                        if "auto_check_update" in saved:
-                            return
-                    settings = saved
-                    break
-                except Exception:
-                    if candidate == self.state_file:
-                        try:
-                            shutil.copy2(candidate, candidate.with_suffix(".corrupt.bak"))
-                        except Exception:
-                            pass
+            if not candidate.exists():
+                continue
+            try:
+                saved = json.loads(candidate.read_text(encoding="utf-8-sig"))
+                if not isinstance(saved, dict):
+                    raise ValueError("进度文件格式异常")
+                data = self._prepare_profile(saved)
+                active_id = saved.get("active_profile_id", "default")
+                names = saved.get("profile_names", {"default": "默认账号"})
+                inactive = saved.get("inactive_profiles", {})
+                if (not isinstance(names, dict) or active_id not in names or not isinstance(inactive, dict)
+                        or set(inactive) != set(names) - {active_id}
+                        or not all(isinstance(v, dict) for v in inactive.values())):
+                    raise ValueError("账号索引与存档不匹配")
+                self._names = {k: profiles.profile_name(v) for k, v in names.items()}
+                self.active_profile_id, self._inactive = active_id, inactive
+                self._apply_profile(data)
+                break
+            except (ValueError, TypeError, OverflowError, AttributeError, RecursionError):
+                if candidate == self.state_file:
+                    shutil.copy2(candidate, candidate.with_suffix(".corrupt.bak"))
+                if candidate == backup or not backup.exists():
+                    raise ValueError("存档损坏，已保留原文件，请从备份恢复")
+        identity = saved.get("install_id")
+        self.install_id = (identity if isinstance(identity, str) and re.fullmatch(r"[0-9a-f]{32}", identity)
+                           else uuid.uuid4().hex)
+        seen = saved.get("last_seen_version")
+        seen_clean = seen.strip() if isinstance(seen, str) else ""
+        self.last_seen_version = (
+            seen_clean if seen_clean and len(seen_clean) <= 64 and seen_clean.isprintable() else ""
+        )
+        payload = {**saved, **self._payload()}
+        if payload != saved or candidate == backup:
+            try:
+                self._write_progress(payload, make_backup=candidate != backup)
+            except OSError:
+                self.install_id = ""
+                log.warning("进度初始化未能写入，本次跳过更新检查")
 
-        self.install_id = self.install_id or uuid.uuid4().hex
-        settings.update(install_id=self.install_id, auto_check_update=self.auto_check_update)
-        try:
-            self._write_progress(settings, make_backup=candidate != backup)
-        except OSError:
-            self.install_id = ""
-            log.info("匿名更新编号未能保存，本次跳过更新检查")
+    def _payload(self) -> dict:
+        # Keep the current account in the legacy top-level format. One replace commits both
+        # the index and all profiles, including a switch or an overwrite import.
+        return dict(self._active_data(), install_id=self.install_id,
+                    last_seen_version=self.last_seen_version,
+                    active_profile_id=self.active_profile_id,
+                    profile_names=self._names, inactive_profiles=self._inactive)
+
+    def should_show_release_notes(self, version: str = APP_VERSION) -> bool:
+        target = version.strip() if isinstance(version, str) else ""
+        if not target:
+            return False
+        with self._lock:
+            return self.last_seen_version != target
+
+    def mark_release_notes_seen(self, version: str = APP_VERSION) -> bool:
+        target = version.strip() if isinstance(version, str) else ""
+        if not target or len(target) > 64 or not target.isprintable():
+            raise ValueError("版本号格式无效")
+        with self._lock:
+            if self.last_seen_version == target:
+                return False
+            self.last_seen_version = target
+            self._save_progress_unlocked()
+            return True
+
+    def _invalidate(self) -> None:
+        self._state_version += 1
+        self._stats_cache.clear()
+        self._visible_cache.clear()
 
     def _save_progress_unlocked(self, *, strict: bool = False) -> None:
-        payload = {
-            "done_map": self.done_map,
-            "verified_undone": self.verified_undone,
-            "auto_history": self.auto_history[-200:],
-            "install_id": self.install_id,
-            **self.get_filter_state(),
-        }
         try:
-            self._write_progress(payload)
+            self._write_progress(self._payload())
         except OSError:
             if strict:
                 raise
-        self._state_version += 1
-        self._stats_cache.clear()
+            log.exception("进度写入失败")
+        self._invalidate()
 
     def _write_progress(self, payload, *, make_backup=True) -> None:
-        serialized = json.dumps(payload, ensure_ascii=False, indent=2)
-        tmp = self.state_file.with_name(f"{self.state_file.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
+        self._atomic_json(self.state_file, payload, make_backup=make_backup)
+        self._lane_opacity_pending = False
+
+    @staticmethod
+    def _atomic_json(target: Path, payload: dict, *, make_backup=False) -> None:
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
         try:
             tmp.write_text(serialized, encoding="utf-8")
-            if make_backup and self.state_file.exists():
-                try:
-                    shutil.copy2(self.state_file, self.state_file.with_suffix(".bak"))
-                except Exception:
-                    pass
-            tmp.replace(self.state_file)
-        except Exception:
+            if make_backup and target.is_file():
+                shutil.copy2(target, target.with_suffix(".bak"))
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def list_profiles(self) -> list[dict]:
+        with self._lock:
+            return [{"id": pid, "name": name, "active": pid == self.active_profile_id}
+                    for pid, name in self._names.items()]
+
+    @contextmanager
+    def profile_access(self):
+        """Keep the displayed account and the data read or changed together."""
+        with self._lock:
+            yield self._names[self.active_profile_id]
+
+    def _commit_profiles(self, names: dict, active_id: str, replacement: dict | None = None) -> None:
+        """Stage the switch first. A failed write cannot publish half an account."""
+        inactive = {**self._inactive, self.active_profile_id: self._active_data()}
+        data = inactive.pop(active_id, {}) if replacement is None else replacement
+        inactive = {k: v for k, v in inactive.items() if k in names and k != active_id}
+        changed = active_id != self.active_profile_id or replacement is not None
+        if changed:
+            data = self._prepare_profile(data)
+        self._write_progress(dict(data, install_id=self.install_id,
+                                  last_seen_version=self.last_seen_version,
+                                  active_profile_id=active_id,
+                                  profile_names=names, inactive_profiles=inactive))
+        self.active_profile_id, self._names, self._inactive = active_id, names, inactive
+        if changed:
+            self._apply_profile(data)
+            self.profile_revision += 1
+            diagnostics.sync_settings(self, verbose_changed=True)
+        self._invalidate()
+
+    def _check_name(self, name: str, current: str | None = None) -> str:
+        name = profiles.profile_name(name)
+        if any(pid != current and n.casefold() == name.casefold() for pid, n in self._names.items()):
+            raise ValueError("账号名已存在")
+        return name
+
+    def create_profile(self, name: str) -> str:
+        with self._lock:
+            pid = uuid.uuid4().hex
+            fresh = dict(self._defaults, auto_check_update=self.auto_check_update)
+            self._commit_profiles({**self._names, pid: self._check_name(name)}, pid, fresh)
+            return pid
+
+    def switch_profile(self, profile_id: str) -> None:
+        with self._lock:
+            if profile_id not in self._names:
+                raise ValueError("找不到该账号")
+            if profile_id != self.active_profile_id:
+                self._commit_profiles(self._names, profile_id)
+
+    def rename_profile(self, profile_id: str, new_name: str) -> None:
+        with self._lock:
+            if profile_id not in self._names:
+                raise ValueError("找不到该账号")
+            names = {**self._names, profile_id: self._check_name(new_name, profile_id)}
+            self._commit_profiles(names, self.active_profile_id)
+
+    def delete_profile(self, profile_id: str) -> None:
+        with self._lock:
+            if profile_id not in self._names or len(self._names) == 1:
+                raise ValueError("账号不存在或已是最后一个账号")
+            names = {k: v for k, v in self._names.items() if k != profile_id}
+            self._commit_profiles(names, self.active_profile_id if self.active_profile_id in names else next(iter(names)))
+
+    def export_profile_bundle(self, file_path: str | Path) -> Path:
+        target = Path(file_path).resolve()
+        if target in {self.state_file.resolve(), self.state_file.with_suffix(".bak").resolve(),
+                      (self.state_file.parent / "gps_route.json").resolve()}:
+            raise ValueError("不能覆盖程序正在使用的存档")
+        with self._lock:
+            self.check_daily_chest_reset()
+            settings = self.get_filter_state()
+            progress = {k: v for k, v in self._active_data().items() if k not in settings}
+            self._atomic_json(target, dict(schema=profiles.SCHEMA, version=profiles.VERSION,
+                                          name=self._names[self.active_profile_id], settings=settings,
+                                          progress=progress))
+        return target
+
+    def import_profile_bundle(self, file_path: str | Path, as_new_profile: bool = True) -> str:
+        name, data = profiles.load_bundle(Path(file_path), self._defaults, GROUP_META)
+        data["selected_kibo_species"] = self._validate_species(data["selected_kibo_species"])
+        with self._lock:
+            names, pid = self._names.copy(), self.active_profile_id
+            if as_new_profile:
+                pid = uuid.uuid4().hex
+                base, n = name, 1
+                taken = {s.casefold() for s in names.values()}
+                while name.casefold() in taken:
+                    n += 1
+                    suffix = f" ({n})"
+                    name = base[:32-len(suffix)] + suffix
+                names[pid] = name
+            self._commit_profiles(names, pid, data)
+            return pid
+
+    def _remove_daily(self, data: dict) -> None:
+        for k in ("done_map", "verified_undone"):
+            data[k] = {pid: v for pid, v in data[k].items() if pid not in self._daily_ids}
+        data["auto_history"] = [r for r in data["auto_history"] if r.get("poi_id") not in self._daily_ids]
+
+    def reset_daily_chests(self, now=None) -> int:
+        with self._lock:
+            data = self._active_data()
+            self._remove_daily(data)
+            count = len(self.done_map) - len(data["done_map"])
+            data["daily_chest_reset_key"] = daily_reset_key(now)
+            self._write_progress({**self._payload(), **data})
+            self.done_map, self.verified_undone = data["done_map"], data["verified_undone"]
+            self.auto_history, self.daily_chest_reset_key = data["auto_history"], data["daily_chest_reset_key"]
+            self._invalidate()
+            return count
+
+    def check_daily_chest_reset(self, now=None) -> bool:
+        with self._lock:
+            if self.daily_chest_reset_key == daily_reset_key(now):
+                return False
+            self.reset_daily_chests(now)
+            return True
+
+    def poll_daily_reset(self) -> None:
+        now = time.monotonic()
+        if now >= self._next_reset_check:
+            self._next_reset_check = now + 1
             try:
-                if tmp.exists():
-                    tmp.unlink()
-            except Exception:
-                pass
-            raise
+                self.check_daily_chest_reset()
+            except OSError:
+                self._next_reset_check = now + 30
+                log.exception("每日宝箱重置写入失败，稍后重试")
+
+    def mark_nearest(self, area_id: int, player_wx: float, player_wz: float) -> dict | None:
+        with self._lock:
+            if not all(map(math.isfinite, (player_wx, player_wz))):
+                return None
+            self.check_daily_chest_reset()
+            best, distance = None, 30.0
+            query = self.search_query.casefold()
+            selected = set(self.selected_kibo_species)
+            for poi in self.pois_by_area.get(area_id, ()):
+                if poi.group_id not in self.active_groups or poi.id in self.done_map:
+                    continue
+                if selected and poi.species and poi.habitat_species(selected) is None:
+                    continue
+                if query and not any(query in s.casefold() for s in (poi.name, poi.subtitle, poi.category_label)):
+                    continue
+                d = math.hypot(poi.world_x - player_wx, poi.world_z - player_wz)
+                if d <= distance and (best is None or d < distance):
+                    best, distance = poi, d
+            return self.mark_done(best.id, source="manual_hotkey", distance_m=distance) if best else None
 
     def clear_all_progress(self) -> int:
         """Reset point progress and return the number of records removed, including undo history."""
@@ -684,6 +996,8 @@ class MapDatabase:
 
     def mark_done(self, poi_id: str, *, source: str = "manual", distance_m: float | None = None) -> dict[str, Any] | None:
         with self._lock:
+            if poi_id in self._daily_ids:
+                self.check_daily_chest_reset()
             if poi_id in self.done_map:
                 return None
             poi = self.poi_by_id.get(poi_id)
@@ -698,11 +1012,24 @@ class MapDatabase:
                 "distance_m": round(distance_m, 1) if distance_m is not None else None,
             }
             self.done_map[poi_id] = rec
-            self.verified_undone.pop(poi_id, None)
-            if source == "auto_minimap":
+            prev = self.verified_undone.pop(poi_id, None)
+            tracked = source in ("auto_minimap", "manual_hotkey")
+            if tracked:
                 self.auto_history.append(rec)
-                log.info("自动核销成功")
-            self._save_progress_unlocked()
+            try:
+                self._save_progress_unlocked(strict=True)
+            except OSError:
+                self.done_map.pop(poi_id)
+                if tracked:
+                    self.auto_history.pop()
+                if prev is not None:
+                    self.verified_undone[poi_id] = prev
+                if source == "auto_minimap":
+                    log.exception("自动核销写入失败，已保留原进度")
+                    return None
+                raise
+            if tracked:
+                log.info("自动核销成功" if source == "auto_minimap" else "快捷键核销成功")
             return rec
 
     def unmark_done(self, poi_id: str) -> bool:
@@ -724,13 +1051,19 @@ class MapDatabase:
 
     def undo_last_auto(self) -> dict[str, Any] | None:
         with self._lock:
+            self.check_daily_chest_reset()
             while self.auto_history:
                 last = self.auto_history.pop()
                 pid = last.get("poi_id", "")
                 if pid in self.done_map:
-                    self.done_map.pop(pid, None)
-                    self._save_progress_unlocked()
-                    log.info("已撤销自动核销")
+                    rec = self.done_map.pop(pid)
+                    try:
+                        self._save_progress_unlocked(strict=True)
+                    except OSError:
+                        self.done_map[pid] = rec
+                        self.auto_history.append(last)
+                        raise
+                    log.info("已撤销核销")
                     return last
             return None
 
@@ -747,14 +1080,23 @@ class MapDatabase:
     def get_filter_state(self) -> dict[str, Any]:
         with self._lock:
             return {
+                **{key: getattr(self, key) for key in DEFAULT_HOTKEYS},
+                "capture_mode": self.capture_mode,
+                "capture_target_title": self.capture_target_title,
+                "capture_target_class": self.capture_target_class,
                 "overlay_enabled": self.overlay_enabled,
                 "overlay_bigmap_enabled": self.overlay_bigmap_enabled,
                 "overlay_minimap_gps_enabled": self.overlay_minimap_gps_enabled,
+                "minimap_lane_enabled": self.minimap_lane_enabled,
+                "minimap_lane_opacity": self.minimap_lane_opacity,
+                "star_compass_enabled": self.star_compass_enabled,
+                "special_kibo_radar_enabled": self.special_kibo_radar_enabled,
                 "debug_verbose_log": self.debug_verbose_log,
                 "debug_attach_crops": self.debug_attach_crops,
                 "auto_check_update": self.auto_check_update,
                 "search_query": self.search_query,
                 "active_groups": sorted(self.active_groups),
+                "selected_kibo_species": list(self.selected_kibo_species),
                 "show_routes": self.show_routes,
                 "hide_done": self.hide_done,
                 "auto_verify_kibo_puzzle": self.auto_verify_kibo_puzzle,
@@ -762,13 +1104,42 @@ class MapDatabase:
                 "auto_verify_astraxiom": self.auto_verify_astraxiom,
             }
 
+    def preview_lane_opacity(self, value: float, profile_revision: int) -> bool:
+        """Publish a slider position immediately, under the account that began the edit."""
+        with self._lock:
+            if self.profile_revision != profile_revision:
+                return False
+            value = profiles.lane_opacity(value)
+            if self.minimap_lane_opacity != value:
+                self.minimap_lane_opacity = value
+                self._lane_opacity_pending = True
+                self._state_version += 1
+            return True
+
+    def flush_lane_opacity(self) -> None:
+        with self._lock:
+            if self._lane_opacity_pending:
+                self._write_progress(self._payload())
+
+    def _validate_species(self, names: list[str], *, require_known: bool = True) -> list[str]:
+        if not isinstance(names, list) or any(
+            not isinstance(n, str) or not n or (require_known and n not in self._kibo_species) for n in names
+        ):
+            raise ValueError("奇波物种筛选包含未知名称")
+        return sorted(set(names))
+
     def update_filters(
         self,
         *,
         overlay_enabled: bool | None = None,
         overlay_bigmap_enabled: bool | None = None,
         overlay_minimap_gps_enabled: bool | None = None,
+        minimap_lane_enabled: bool | None = None,
+        minimap_lane_opacity: float | None = None,
+        star_compass_enabled: bool | None = None,
+        special_kibo_radar_enabled: bool | None = None,
         active_groups: list[str] | None = None,
+        selected_kibo_species: list[str] | None = None,
         show_routes: bool | None = None,
         hide_done: bool | None = None,
         auto_verify_kibo_puzzle: bool | None = None,
@@ -778,15 +1149,53 @@ class MapDatabase:
         debug_attach_crops: bool | None = None,
         auto_check_update: bool | None = None,
         search_query: str | None = None,
+        hotkey_mark_nearest: str | None = None,
+        hotkey_undo_mark: str | None = None,
+        hotkey_skip_gps: str | None = None,
+        capture_mode: str | None = None,
+        capture_target_title: str | None = None,
+        capture_target_class: str | None = None,
+        capture_target_hwnd: int | None = None,
     ) -> None:
         with self._lock:
             previous = self.get_filter_state()
-            changed = False
+            if minimap_lane_opacity is not None:
+                minimap_lane_opacity = profiles.lane_opacity(minimap_lane_opacity)
+            old_hwnd = self.capture_target_hwnd
+            values = dict(previous)
+            for k, v in (("hotkey_mark_nearest", hotkey_mark_nearest), ("hotkey_undo_mark", hotkey_undo_mark),
+                         ("hotkey_skip_gps", hotkey_skip_gps), ("capture_mode", capture_mode),
+                         ("capture_target_title", capture_target_title), ("capture_target_class", capture_target_class)):
+                if v is not None:
+                    values[k] = v
+            keys, capture = validate_hotkeys(values), profiles.capture_settings(values)
+            if capture_target_hwnd is not None and (type(capture_target_hwnd) is not int or capture_target_hwnd < 0):
+                raise ValueError("无效的窗口句柄")
+            if active_groups is not None:
+                active_groups = [group for group in active_groups if group in GROUP_META]
+            if selected_kibo_species is not None:
+                selected_kibo_species = self._validate_species(selected_kibo_species)
+            if any(previous[k] != v for k, v in capture.items()):
+                self.capture_target_hwnd = 0
+            if capture_target_hwnd is not None:
+                self.capture_target_hwnd = capture_target_hwnd
+            changed = old_hwnd != self.capture_target_hwnd
+            if minimap_lane_opacity is not None and (self.minimap_lane_opacity != minimap_lane_opacity
+                                                     or self._lane_opacity_pending):
+                self.minimap_lane_opacity = minimap_lane_opacity
+                changed = True
+            for key, value in {**keys, **capture}.items():
+                if previous[key] != value:
+                    setattr(self, key, value)
+                    changed = True
             for key, value in (("overlay_enabled", overlay_enabled),
                                ("auto_check_update", auto_check_update),
                                ("debug_verbose_log", debug_verbose_log),
                                ("debug_attach_crops", debug_attach_crops),
                                ("overlay_bigmap_enabled", overlay_bigmap_enabled),
+                               ("minimap_lane_enabled", minimap_lane_enabled),
+                               ("star_compass_enabled", star_compass_enabled),
+                               ("special_kibo_radar_enabled", special_kibo_radar_enabled),
                                ("overlay_minimap_gps_enabled", overlay_minimap_gps_enabled)):
                 if value is not None and bool(value) != getattr(self, key):
                     setattr(self, key, bool(value))
@@ -794,6 +1203,18 @@ class MapDatabase:
             if active_groups is not None and set(active_groups) != self.active_groups:
                 self.active_groups = set(active_groups)
                 changed = True
+            if selected_kibo_species is not None and selected_kibo_species != self.selected_kibo_species:
+                self.selected_kibo_species = selected_kibo_species
+                changed = True
+            if selected_kibo_species is not None and active_groups is None:
+                synced_groups = set(self.active_groups)
+                if selected_kibo_species:
+                    synced_groups.add("capturable_kibo")
+                else:
+                    synced_groups.discard("capturable_kibo")
+                if synced_groups != self.active_groups:
+                    self.active_groups = synced_groups
+                    changed = True
             if show_routes is not None and bool(show_routes) != self.show_routes:
                 self.show_routes = bool(show_routes)
                 changed = True
@@ -816,12 +1237,28 @@ class MapDatabase:
                 try:
                     self._save_progress_unlocked(strict=True)
                 except OSError:
+                    self.capture_target_hwnd = old_hwnd
                     self.active_groups = set(previous.pop("active_groups"))
                     for key, value in previous.items():
                         setattr(self, key, value)
                     raise
+                if any(previous[k] != getattr(self, k) for k in (
+                        "overlay_enabled", "star_compass_enabled", "special_kibo_radar_enabled")):
+                    self.compass_revision += 1
+                if any(previous[k] != getattr(self, k) for k in (
+                        "overlay_enabled", "overlay_minimap_gps_enabled", "minimap_lane_enabled")):
+                    self._publish_minimap_lane_setting()
             if changed or debug_verbose_log is not None:
                 diagnostics.sync_settings(self, verbose_changed=debug_verbose_log is not None)
+
+    def hotkey_bindings(self) -> tuple[str, str, str]:
+        with self._lock:
+            return self.hotkey_mark_nearest, self.hotkey_undo_mark, self.hotkey_skip_gps
+
+    def capture_binding(self) -> tuple[str, str, str, int, int]:
+        with self._lock:
+            return (self.capture_mode, self.capture_target_title, self.capture_target_class,
+                    self.capture_target_hwnd, self.profile_revision)
 
     def set_group_enabled(self, group_id: str, enabled: bool) -> None:
         with self._lock:
@@ -852,6 +1289,7 @@ class MapDatabase:
         pois = self.pois_by_area.get(area_id, [])
         q = self.search_query.lower()
         groups = self.active_groups
+        selected = set(self.selected_kibo_species)
         hide_done = self.hide_done
         done_map = self.done_map
         ver_undone = self.verified_undone
@@ -876,6 +1314,17 @@ class MapDatabase:
             elif p.id in ver_undone:
                 status = "verified_undone"
 
+            habitat = {}
+            if p.species:
+                if not selected and not q:
+                    continue
+                species = p.habitat_species(selected)
+                if species is None:
+                    continue
+                info = self._kibo_species[species]
+                habitat = dict(species=p.species, display_species=species, pixel_file=info["pixel_file"],
+                               icon_url=info["icon_url"], species_filtered=bool(selected))
+
             out.append({
                 "id": p.id,
                 "group_id": p.group_id,
@@ -894,6 +1343,7 @@ class MapDatabase:
                 "icon": p.icon_rel,
                 "status": status,
                 "done_source": done_source,
+                **habitat,
             })
         return out
 
