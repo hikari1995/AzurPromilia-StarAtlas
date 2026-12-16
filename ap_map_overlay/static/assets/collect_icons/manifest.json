@@ -1,0 +1,214 @@
+{
+  "金露花": {
+    "file": "jinluhua.png",
+    "cat": "花卉"
+  },
+  "岚灵花": {
+    "file": "lanlinghua.png",
+    "cat": "花卉"
+  },
+  "加杜莲": {
+    "file": "jiadulian.png",
+    "cat": "花卉"
+  },
+  "飞燕花": {
+    "file": "feiyanhua.png",
+    "cat": "花卉"
+  },
+  "清月果": {
+    "file": "qingyueguo.png",
+    "cat": "野果"
+  },
+  "苦阳果": {
+    "file": "kuyangguo.png",
+    "cat": "野果"
+  },
+  "红果": {
+    "file": "hongguo.png",
+    "cat": "野果"
+  },
+  "桃荔子": {
+    "file": "taolizi.png",
+    "cat": "野果"
+  },
+  "晶幽莓": {
+    "file": "jingyoumei.png",
+    "cat": "野果"
+  },
+  "汁石": {
+    "file": "zhishi.png",
+    "cat": "野果"
+  },
+  "赤化汁石": {
+    "file": "chihuazhishi.png",
+    "cat": "野果"
+  },
+  "斑红菇": {
+    "file": "banhonggu.png",
+    "cat": "野果"
+  },
+  "雾荧蕈": {
+    "file": "wuyingxun.png",
+    "cat": "野果"
+  },
+  "夜明菇": {
+    "file": "yeminggu.png",
+    "cat": "野果"
+  },
+  "余烬菇": {
+    "file": "yujingu.png",
+    "cat": "野果"
+  },
+  "月麻": {
+    "file": "yuema.png",
+    "cat": "作物"
+  },
+  "云棉": {
+    "file": "yunmian.png",
+    "cat": "作物"
+  },
+  "金麦": {
+    "file": "jinmai.png",
+    "cat": "作物"
+  },
+  "金沙南瓜": {
+    "file": "jinshanangua.png",
+    "cat": "作物"
+  },
+  "狼椒": {
+    "file": "langjiao.png",
+    "cat": "作物"
+  },
+  "水灵瓜": {
+    "file": "shuilinggua.png",
+    "cat": "作物"
+  },
+  "糖心包菜": {
+    "file": "tangxinbaocai.png",
+    "cat": "作物"
+  },
+  "红茄": {
+    "file": "hongqie.png",
+    "cat": "作物"
+  },
+  "丰盈玉米": {
+    "file": "fengyingyumi.png",
+    "cat": "作物"
+  },
+  "脆心红萝": {
+    "file": "cuixinhongluo.png",
+    "cat": "作物"
+  },
+  "新月薯": {
+    "file": "xinyueshu.png",
+    "cat": "作物"
+  },
+  "空之莲": {
+    "file": "kongzhilian.png",
+    "cat": "药草"
+  },
+  "水霖花": {
+    "file": "shuilinhua.png",
+    "cat": "药草"
+  },
+  "喵须草": {
+    "file": "miaoxucao.png",
+    "cat": "药草"
+  },
+  "鹰咬豆": {
+    "file": "yingyaodou.png",
+    "cat": "药草"
+  },
+  "薰影草": {
+    "file": "xunyingcao.png",
+    "cat": "药草"
+  },
+  "曼德龙草": {
+    "file": "mandelongcao.png",
+    "cat": "药草"
+  },
+  "霜狼茅": {
+    "file": "shuanglangmao.png",
+    "cat": "药草"
+  },
+  "震雷果": {
+    "file": "zhenleiguo.png",
+    "cat": "药草"
+  },
+  "香蒲绒": {
+    "file": "xiangpurong.png",
+    "cat": "药草"
+  },
+  "星辉矿": {
+    "file": "xinghuikuang.png",
+    "cat": "矿石"
+  },
+  "风铜矿": {
+    "file": "fengtongkuang.png",
+    "cat": "矿石"
+  },
+  "闪锡矿": {
+    "file": "shanxikuang.png",
+    "cat": "矿石"
+  },
+  "空铁矿": {
+    "file": "kongtiekuang.png",
+    "cat": "矿石"
+  },
+  "苍火黄矿": {
+    "file": "canghuohuangkuang.png",
+    "cat": "矿石"
+  },
+  "闪硝矿": {
+    "file": "shanxiaokuang.png",
+    "cat": "矿石"
+  },
+  "焰光石矿": {
+    "file": "yanguangshikuang.png",
+    "cat": "矿石"
+  },
+  "镜铁矿": {
+    "file": "jingtiekuang.png",
+    "cat": "矿石"
+  },
+  "尘石": {
+    "file": "chenshi.png",
+    "cat": "石材"
+  },
+  "坚岩": {
+    "file": "jianyan.png",
+    "cat": "石材"
+  },
+  "白英石": {
+    "file": "baiyingshi.png",
+    "cat": "石材"
+  },
+  "欣叶树": {
+    "file": "xinyeshu.png",
+    "cat": "木材"
+  },
+  "薰风树": {
+    "file": "xunfengshu.png",
+    "cat": "木材"
+  },
+  "悠荡树": {
+    "file": "youdangshu.png",
+    "cat": "木材"
+  },
+  "派派树": {
+    "file": "paipaishu.png",
+    "cat": "木材"
+  },
+  "派派树杆": {
+    "file": "paipaishugan.png",
+    "cat": "木材"
+  },
+  "秋橡树": {
+    "file": "qiuxiangshu.png",
+    "cat": "木材"
+  },
+  "灌木": {
+    "file": "guanmu.png",
+    "cat": "灌木"
+  }
+}

@@ -4,8 +4,9 @@ import sys
 
 APP_NAME = "蓝色星原领航台"
 APP_SHORT_NAME = "星图"
-APP_VERSION = "v1.1.1"
+APP_VERSION = "v1.2.0"
 ENGINE_VERSION = "1.0-d3d11-165hz-desktop"
+BUILD_TAG = "v1.2.0-pyqt6"
 
 # Author & community metadata
 AUTHOR_NAME = "天之圣杯hikari"
@@ -16,7 +17,7 @@ QQ_GROUP_NUMBER = "535714492"
 QQ_GROUP = f"{QQ_GROUP_NAME}（{QQ_GROUP_NUMBER}）"
 ANTI_RESALE_NOTICE = "本工具完全免费开源，严禁任何形式的倒卖与付费打包；如果你是花钱买的，请立即退款并举报！"
 
-OVERLAY_TITLE = f"{APP_SHORT_NAME} v1.1 · 桌面165Hz"
+OVERLAY_TITLE = f"{APP_SHORT_NAME} v1.2 · 桌面165Hz"
 DATA_SOURCE_SUMMARY = "离线数据源自开源社区共享地图数据 · 纯本地零侵入视觉识别"
 DATA_SOURCE_DETAIL = (
     "内置地图与探索点位源自开源社区共享数据，涵盖新芽山谷、弗利斯城邦与夏露露村三大区域点位、"
@@ -28,6 +29,18 @@ CAPTURE_DETAIL = (
 )
 
 RELEASE_NOTES: tuple[dict[str, object], ...] = (
+    {
+        "version": "v1.2.0",
+        "date": "2026-12-16",
+        "title": "路线编辑增强、扫图足迹与 PyQt6 架构升级",
+        "items": (
+            "七页签主控台与网页悬浮设置抽屉：桌面主控台升级为七页签清晰分区，网页星图新增侧滑悬浮设置抽屉，三端同步显示高可见度新版提醒。",
+            "路线编辑与工坊管理全面增强：支持任意路线一键反向、改名与单点拖拽插删、传送断点分段合集、50m/80m/100m 探测范围调节，以及工坊作者自主更新与删除。",
+            "扫图足迹、自由跟跑罗盘与静默纯净模式：大地图半透明记录本趟扫图轨迹与特殊奇波发现点；支持精准踩点/宽松过站/自由底线三种跟跑与罗盘微调；新增静默模式隐藏顶部状态提示条。",
+            "采集物原版图标与全图点位深度清洗：采集物升级为按种类原版图标并支持「单个点位 / 密集片区」双模式；清洗剔除内部相机脏点、补齐典籍信件阅读物，奇波雷达升级柔和星铃音并消除骑乘误报。",
+            "PyQt6 架构升级与 Win10/Win11 稳定性加固：全面升级 PyQt6 根治 Intel 核显 D3D9on12 启动闪退，支持浏览器主控自动兜底、单实例防多开，并修复 Win10/Win11 全屏置顶与 165Hz 跨带隐藏掉底。",
+        ),
+    },
     {
         "version": "v1.1.1",
         "date": "2026-12-11",

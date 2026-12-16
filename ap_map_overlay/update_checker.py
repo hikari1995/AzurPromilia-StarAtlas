@@ -80,8 +80,29 @@ def _web_url(value):
     return url
 
 
+def clear_cached_update(db) -> None:
+    if db is not None and hasattr(db, "_cached_update_result"):
+        setattr(db, "_cached_update_result", None)
+
+
+def get_cached_update(db) -> dict | None:
+    if db is None or not getattr(db, "auto_check_update", True):
+        clear_cached_update(db)
+        return None
+    res = getattr(db, "_cached_update_result", None)
+    if isinstance(res, UpdateResult) and res.status == "available":
+        return {
+            "version": res.version,
+            "download_url": res.download_url,
+            "changelog": res.changelog,
+        }
+    return None
+
+
 def check_for_update(db, *, automatic=False) -> UpdateResult:
     if not db.auto_check_update or (automatic and os.getenv("AP_DISABLE_UPDATE_CHECK") == "1"):
+        if not db.auto_check_update:
+            clear_cached_update(db)
         return UpdateResult("disabled")
     try:
         if not re.fullmatch(r"[0-9a-f]{32}", db.install_id):
@@ -104,7 +125,11 @@ def check_for_update(db, *, automatic=False) -> UpdateResult:
             link = release.get("download_url")
             _web_url(link)
             changelog = _sanitize_changelog(release.get("changelog"))
-            return UpdateResult("available", "v" + latest.strip().lstrip("vV"), link, changelog)
+            res = UpdateResult("available", "v" + latest.strip().lstrip("vV"), link, changelog)
+            if db.auto_check_update:
+                setattr(db, "_cached_update_result", res)
+            return res
+        clear_cached_update(db)
         return UpdateResult("current", APP_VERSION)
     except (OSError, HTTPException, ValueError, RecursionError) as error:
         if isinstance(error, HTTPError):

@@ -211,7 +211,7 @@ def publish(db, raw, snapshot=None):
     payload = public_fields(db, raw)
     if "source_route_id" in raw and (
         snapshot is None or snapshot.route_id != raw["source_route_id"] or snapshot.area_id != payload["area_id"]
-        or snapshot.route_name.startswith("预设·") or snapshot.route_id.startswith("workshop_")
+        or snapshot.preset_origin or snapshot.route_name.startswith("预设·") or snapshot.route_id.startswith("workshop_")
         or payload["stops"] != [{"x": p.npx, "y": p.npy} for p in snapshot.waypoints]
     ):
         raise WorkshopError(409, "route_changed", "当前路线已更改，请重新打开上传浮层")
@@ -235,7 +235,7 @@ def fetch_route(db, identifier, *, download=False):
 
 
 def activate_route(db, gps, route):
-    from .gps_router import GpsSavedRoute, GpsWaypoint
+    from .gps_router import GpsWaypoint
 
     aid = route["area_id"]
     projection = db.areas[aid].projection
@@ -248,7 +248,7 @@ def activate_route(db, gps, route):
         state = gps.get_snapshot()
         kept = tuple(r for r in state.saved_routes if r.route_id != local_id)
         if state.waypoints and state.route_id != local_id:
-            kept += (GpsSavedRoute(state.route_id, state.route_name, state.area_id, state.active_idx, state.waypoints),)
+            kept += (state.as_saved(),)
         try:
             return gps._publish(waypoints, 0, route_id=local_id, route_name=route["title"], saved_routes=kept)
         except OSError:

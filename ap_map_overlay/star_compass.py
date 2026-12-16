@@ -49,6 +49,7 @@ class StarCompassState:
     kibo: CompassTarget | None = None
     sound_edge: bool = False
     radar_locked: bool = True
+    kibo_acquired_frame: int | None = None
 
     @property
     def is_empty(self) -> bool:
@@ -77,6 +78,8 @@ class RadarCalibration:
     max_gap_s: float = 0.75
     sound_cooldown_s: float = 15.0
     distance_multiplier: float = 1.0
+    static_artifact_travel_m: float = 18.0
+    static_artifact_shift_px: float = 5.0
 
     def __post_init__(self):
         thresholds = (self.min_lock_confidence, self.min_shape_iou, self.min_gold_recall,
@@ -405,6 +408,11 @@ class SpecialKiboRadar:
         self.hits = 0
         self.last_frame: int | None = None
         self.last_observation = self.last_hit = self.last_atlas_fix = -math.inf
+        self._anchor_hit: tuple[float, float] | None = None
+        self._anchor_player: tuple[float, float] | None = None
+        self._suppressed_hit: tuple[float, float] | None = None
+        self._suppressed_last = -math.inf
+        self.acquired_frame = None
 
     def has_atlas_fix(self, snap: VisionSnapshot) -> bool:
         if not snap.minimap_confidence >= self.config.min_lock_confidence:
@@ -474,7 +482,7 @@ class SpecialKiboRadar:
         hsv = cv2.cvtColor(disk[:, :, :3], cv2.COLOR_BGR2HSV)
         bgr = None
         best = None
-        for egg in (False, True):
+        for egg in (False,):
             body_range, detail_range = _color_ranges(self.config, egg)
             body = cv2.inRange(hsv, *body_range) & self.disk_mask
             if cv2.countNonZero(body) < 7:
@@ -513,6 +521,31 @@ class SpecialKiboRadar:
         match = self._find_icon(disk) if disk is not None and disk.shape[:2] == (DISK_SIZE, DISK_SIZE) else None
         hit = match.center if match is not None else None
         if hit is None:
+            self._anchor_hit = self._anchor_player = None
+            if self._suppressed_hit is not None and now - self._suppressed_last > cfg.target_hold_s:
+                self._suppressed_hit = None
+        else:
+            if self._suppressed_hit is not None:
+                if math.dist(hit, self._suppressed_hit) <= cfg.position_tolerance_px:
+                    self._suppressed_last = now
+                    self.pending = self.position = None
+                    self.hits = 0
+                    return False
+                self._suppressed_hit = None
+            if self.has_atlas_fix(snap) and math.isfinite(snap.player_wx) and math.isfinite(snap.player_wz):
+                ppos = (snap.player_wx, snap.player_wz)
+                if self._anchor_hit is None or math.dist(hit, self._anchor_hit) > cfg.static_artifact_shift_px:
+                    self._anchor_hit, self._anchor_player = hit, ppos
+                elif self._anchor_player is not None and math.dist(ppos, self._anchor_player) >= cfg.static_artifact_travel_m:
+                    # A genuine wild kibo is stationary in world space and must shift on the minimap
+                    # when the player travels >= 18m; a screen-locked mount/HUD icon stays fixed here.
+                    self._suppressed_hit = hit
+                    self._suppressed_last = now
+                    self._anchor_hit = self._anchor_player = None
+                    self.pending = self.position = None
+                    self.hits = 0
+                    return False
+        if hit is None:
             self.pending, self.hits = None, 0
         elif self.pending is None or math.dist(self.pending, hit) > cfg.position_tolerance_px:
             self.pending, self.hits = hit, 1
@@ -525,6 +558,8 @@ class SpecialKiboRadar:
                 self.position = tuple((old + new) * 0.5 for old, new in zip(self.position, hit))
             else:
                 self.position = hit
+                # A new confirmed detection is independent of the audio cooldown.
+                self.acquired_frame = snap.frame_id
             self.last_hit = now
             if not steady and now - self.last_sound >= cfg.sound_cooldown_s:
                 self.last_sound = now
@@ -602,4 +637,5 @@ class StarCompass:
             kibo = CompassTarget(relative_bearing(map_bearing(dx, dy), view), distance,
                                  opacity=opacity)
         radar_locked = self.radar_settings[1] and self.radar.lock_alive(now)
-        return StarCompassState(True, gps, kibo, kibo is not None and self.sound_frame == self.frame, radar_locked)
+        return StarCompassState(True, gps, kibo, kibo is not None and self.sound_frame == self.frame,
+                                radar_locked, self.radar.acquired_frame if kibo else None)

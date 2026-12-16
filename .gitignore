@@ -1,16 +1,28 @@
+# Python / Build / Cache
 __pycache__/
 *.py[cod]
-*.log
-*.zip
-dist/
+*$py.class
+.pytest_cache/
+.zig_cache/
+.gps-qa-*/
 build/
+dist/
+*.spec
+
+# Runtime / Local User Data (NEVER track)
 state/
 logs/
+*.log
+*.zip
+*.tmp
+
+# Private Ops & Secrets (NEVER track)
 ops_cloudflare/
+
+# Heavy Raw Assets & Design Refs (Shared via local junction in dev worktree)
+raw_apbm/
 design_reference/
-.zig_cache/
-.pytest_cache/
-.env
-*.spec
-raw_apbm/data/
-raw_apbm/config.json
+
+# Local Handoff & Scratch Docs
+*_HANDOFF.md
+GOLDEN_165HZ_GPU_LOCK_RECIPE.md

@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from PyQt5.QtGui import QImage, QPainter
-from PyQt5.QtWidgets import QApplication
+from PyQt6.QtGui import QImage, QPainter
+from PyQt6.QtWidgets import QApplication
 
 from ap_map_overlay.database import MapDatabase
 from ap_map_overlay.qt_overlay import MoonlightTransparentOverlay
@@ -87,7 +87,7 @@ def main() -> None:
             still_jitters.append(max_screen_corner_delta_px(sn_s.big_map_view, base_v0, 2560.0, 1440.0))
 
         # 3. Continuous 35-frame drag + zoom tracking + live Qt paint per frame
-        surface = QImage(2560, 1440, QImage.Format_ARGB32_Premultiplied)
+        surface = QImage(2560, 1440, QImage.Format.Format_ARGB32_Premultiplied)
         surface.fill(0)
         warm_p = QPainter(surface)
         overlay._paint_big_map_layer(warm_p, snap0, 2560.0, 1440.0, 1440.0 / 1080.0)
@@ -109,8 +109,8 @@ def main() -> None:
             surface.fill(0)
             tp = time.perf_counter()
             painter = QPainter(surface)
-            painter.setRenderHint(QPainter.Antialiasing, True)
-            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             overlay._paint_big_map_layer(painter, snap, 2560.0, 1440.0, 1440.0 / 1080.0)
             overlay._paint_top_capsule_bar(painter, snap, 2560.0, 1440.0 / 1080.0)
             painter.end()

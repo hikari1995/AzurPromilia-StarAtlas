@@ -22,7 +22,15 @@ class ReleaseProgressTests(unittest.TestCase):
             replace(poi, id="task:A:3", group_id="chest"), replace(poi, id="commission:42"),
         ]
         self.assertEqual(_keep_sidequest_starts(rows), [rows[i] for i in (1, 3, 4, 5, 6)])
-        self.assertEqual(len(self.db.poi_by_id), 12942)
+        self.assertEqual(len(self.db.poi_by_id), 12239)
+        self.assertEqual(sum(p.category == "photo_spot" for p in self.db.poi_by_id.values()), 0)
+        self.assertEqual(sum(p.category == "sparkle_investigation" for p in self.db.poi_by_id.values()), 0)
+        self.assertEqual(sum(p.category == "repair_building" for p in self.db.poi_by_id.values()), 0)
+        self.assertEqual(sum(p.category == "viewpoint" for p in self.db.poi_by_id.values()), 18)
+        self.assertEqual(sum(p.category == "reading" for p in self.db.poi_by_id.values()), 42)
+        self.assertEqual(self.db.stats_summary()["group_counts"]["explore_misc"]["total"], 63)
+        self.assertEqual(self.db.poi_by_id["worldmap_100.json:2610107"].group_id, "chest")
+        self.assertEqual(self.db.poi_by_id["worldmap_100.json:2610107"].category, "chest")
         self.assertEqual([self.db.stats_summary(area)["group_counts"]["sidequest"]["total"]
                           for area in (None, 100000, 101000, 200000)], [77, 24, 36, 17])
 

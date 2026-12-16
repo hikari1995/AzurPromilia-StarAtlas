@@ -15,10 +15,10 @@ import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QPA_FONTDIR", str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"))
-from PyQt5.QtCore import QPointF, QRectF, Qt
-from PyQt5.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen, QPolygonF
-from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen, QPolygonF
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication
 
 from ap_map_overlay.app_meta import STATIC_DIR
 from ap_map_overlay.control_hub_window import ControlHubWindow
@@ -93,15 +93,15 @@ def scaled_real_hud(source, scale):
 
 
 def pixels(image):
-    image = image.convertToFormat(QImage.Format_RGBA8888)
+    image = image.convertToFormat(QImage.Format.Format_RGBA8888)
     data = image.constBits()
-    data.setsize(image.byteCount())
+    data.setsize(image.sizeInBytes())
     return np.frombuffer(data, dtype=np.uint8).reshape(image.height(), image.width(), 4).copy()
 
 
 def canvas(state, w=1280, h=720):
-    image = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-    image.fill(Qt.transparent)
+    image = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
     painter = QPainter(image)
     paint_star_compass(painter, state, w, h)
     painter.end()
@@ -112,10 +112,10 @@ def save_real_calibration(path, original, erased, measurement, state):
     """Draw the camera vector in the source image and use the production HUD painter for the preview."""
     col, gap, margin = 528, 32, 40
     panel_h, top = 451, 155
-    review = QImage(2*margin + 3*col + 2*gap, 756, QImage.Format_RGB32)
+    review = QImage(2*margin + 3*col + 2*gap, 756, QImage.Format.Format_RGB32)
     review.fill(QColor("#12212c"))
     p = QPainter(review)
-    p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+    p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
 
     def text(x, y, s, size, color="#f0f6f7", bold=False):
         font = QFont("Microsoft YaHei")
@@ -133,7 +133,7 @@ def save_real_calibration(path, original, erased, measurement, state):
         text(x, 140, label, 24, bold=True)
     for x, img in zip(xs, (original, erased)):
         rgb = np.ascontiguousarray(img[:, :, ::-1])
-        qi = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888)
+        qi = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
         p.drawImage(QRectF(x, top, col, panel_h), qi)
 
     # Coordinates and angles on this panel come directly from the measured disk.
@@ -142,15 +142,15 @@ def save_real_calibration(path, original, erased, measurement, state):
     p.scale(col / original.shape[1], panel_h / original.shape[0])
     cx, cy = measurement["source_disk_center"]
     radius = measurement["source_usable_radius"]
-    p.setPen(QPen(QColor(mint), 1.3, Qt.DashLine))
+    p.setPen(QPen(QColor(mint), 1.3, Qt.PenStyle.DashLine))
     p.drawEllipse(QPointF(cx, cy), *radius)
     p.setPen(QPen(QColor(gold), 1.8))
     p.drawRect(QRectF(*measurement["source_box"]))
     p.translate(cx, cy)
     p.rotate(measurement["view_deg"])
-    p.setPen(QPen(QColor("#272033"), 3.5, cap=Qt.RoundCap))
+    p.setPen(QPen(QColor("#272033"), 3.5, cap=Qt.PenCapStyle.RoundCap))
     p.drawLine(QPointF(0, 0), QPointF(0, -63))
-    p.setPen(QPen(QColor(rose), 1.8, cap=Qt.RoundCap))
+    p.setPen(QPen(QColor(rose), 1.8, cap=Qt.PenCapStyle.RoundCap))
     p.drawLine(QPointF(0, 0), QPointF(0, -63))
     p.setBrush(QColor(rose))
     p.drawPolygon(QPolygonF([QPointF(0, -68), QPointF(-3, -60), QPointF(3, -60)]))
@@ -162,14 +162,14 @@ def save_real_calibration(path, original, erased, measurement, state):
     p.fillRect(QRectF(xs[2], top, col, panel_h), QColor("#202f3b"))
     p.translate(xs[2] + col/2, top + panel_h/2)
     p.scale(1.32, 1.32)
-    p.setPen(QPen(QColor("#47606d"), 1, Qt.DashLine))
+    p.setPen(QPen(QColor("#47606d"), 1, Qt.PenStyle.DashLine))
     p.drawEllipse(QPointF(0, 0), 115, 115)
     p.drawLine(QPointF(-170, 0), QPointF(170, 0))
     p.drawLine(QPointF(0, -135), QPointF(0, 135))
     for dx, dy, label in ((-7,-143,"前"), (-7,155,"后"), (-185,5,"左"), (175,5,"右")):
         text(dx, dy, label, 13, muted)
     p.setBrush(QColor("#d8e8e6"))
-    p.setPen(Qt.NoPen)
+    p.setPen(Qt.PenStyle.NoPen)
     p.drawEllipse(QPointF(0, 0), 3.5, 3.5)
     text(-13, 23, "玩家", 13, muted)
     p.translate(-640, -360)
@@ -348,7 +348,7 @@ class HeadingAndRadarTests(unittest.TestCase):
                 # occluded half of a positive. No exterior pixels can vote.
                 disk[radar.disk_mask == 0] = (0, 0, 0)
                 match = radar._find_icon(disk)
-                if fraction > 1:
+                if fraction > 1 or sprite == EGG_TEMPLATE_PATH:
                     self.assertIsNone(match)
                 else:
                     self.assertIsNotNone(match)
@@ -356,7 +356,7 @@ class HeadingAndRadarTests(unittest.TestCase):
 
     def test_marginal_fix_needs_geometry_then_uses_same_detector_through_coast(self):
         radar = SpecialKiboRadar()
-        positive = native_stamp(terrain(), raw=False, sprite=EGG_TEMPLATE_PATH)
+        positive = native_stamp(terrain(), raw=False, sprite=ICON_PATH)
         self.assertIsNone(sector_heading(positive))
         live = replace(LOCK, minimap_confidence=.46, minimap_cx=194, minimap_cy=165, minimap_ui_scale=1.33)
         cases = ((replace(live, minimap_confidence=.44), positive),
@@ -412,6 +412,32 @@ class HeadingAndRadarTests(unittest.TestCase):
             self.assertFalse(radar.observe(replace(LOCK, frame_id=n), disk, 2+n/50))
             self.assertIsNone(radar.position)
 
+    def test_mount_hud_static_artifact_suppressed_while_wild_kibo_tracks(self):
+        radar = SpecialKiboRadar()
+        # 1. Screen-locked artifact (e.g. white dragon mount icon stuck at ~40m) stays at the
+        #    exact same minimap pixel while the player flies 24m across the world -> suppressed.
+        disk = native_stamp(terrain(7), (195, 123), 30, raw=False, sprite=ICON_PATH)
+        for step in range(8):
+            snap = replace(LOCK, frame_id=step, player_wx=float(step * 4), player_wz=0.0)
+            radar.observe(snap, disk, step * 0.15)
+        self.assertIsNone(radar.position)
+        # Continues suppressing while still mounted at that spot.
+        self.assertFalse(radar.observe(replace(LOCK, frame_id=9, player_wx=36.0, player_wz=0.0), disk, 1.35))
+        self.assertIsNone(radar.position)
+        # After dismounting (blank frames > target_hold_s), a real wild kibo shifts on the minimap
+        # as the player approaches and remains steadily tracked.
+        blank = terrain(7)
+        radar.observe(replace(LOCK, frame_id=10, player_wx=36.0, player_wz=0.0), blank, 2.6)
+        radar.observe(replace(LOCK, frame_id=11, player_wx=36.0, player_wz=0.0), blank, 2.8)
+        for step in range(8):
+            # Player moves east 3.5m/step -> world-fixed kibo shifts west ~6.5px/step on minimap.
+            kx = int(round(195 - step * 6.5))
+            wild_disk = native_stamp(terrain(7), (kx, 123), 30, raw=False, sprite=ICON_PATH)
+            snap = replace(LOCK, frame_id=12 + step, player_wx=36.0 + step * 3.5, player_wz=0.0)
+            radar.observe(snap, wild_disk, 3.0 + step * 0.15)
+        self.assertIsNotNone(radar.position)
+        self.assertLess(abs(radar.position[0] - (195 - 7 * 6.5)), 8.0)
+
     def test_altitude_chevrons_and_icon_resolution(self):
         radar = SpecialKiboRadar()
         for sprite in (ICON_PATH, EGG_TEMPLATE_PATH):
@@ -424,8 +450,11 @@ class HeadingAndRadarTests(unittest.TestCase):
                             points = np.int32([(79, y - 2*tip), (84, y + 2*tip), (89, y - 2*tip)])
                             cv2.polylines(disk, [points], False, (135, 225, 244), 2, cv2.LINE_AA)
                         match = radar._find_icon(disk)
-                        self.assertIsNotNone(match)
-                        self.assertLess(math.dist(match.center, (84, 85)), 2)
+                        if sprite == EGG_TEMPLATE_PATH:
+                            self.assertIsNone(match)
+                        else:
+                            self.assertIsNotNone(match)
+                            self.assertLess(math.dist(match.center, (84, 85)), 2)
 
     def test_confirm_fade_cooldown_gap_and_distance_calibration(self):
         tracker = StarCompass(RadarCalibration(sound_cooldown_s=2, distance_multiplier=1.2))
@@ -558,70 +587,28 @@ class CompassIntegrationTests(unittest.TestCase):
         self.assertGreater(changed.sum(), 600)
         changed[104:151, 56:87] = False
         self.assertFalse(changed.any(), "抹除区域覆盖了其他实机图标")
-        measurements = []
         self.db.update_filters(overlay_minimap_gps_enabled=False)
         for i, scale in enumerate((.75, 1.0, 1.35, 1.5)):  # 1080p, 1440p, fractional HUD scaling, 2160p
             with self.subTest(scale=scale):
-                disk, _, origin, step = self._real_capture_disk(original, scale)
+                disk, _, _, _ = self._real_capture_disk(original, scale)
                 heading = sector_heading(disk)
                 self.assertIsNotNone(heading)
                 self.assertTrue(155 <= heading <= 170, heading)
                 tracker = self.engine._compass
-                match = tracker.radar._find_icon(disk)
-                self.assertIsNotNone(match)
-                source_hit = origin + (np.array(match.center) + .5) * step - .5
-                self.assertLess(math.dist(source_hit, (71, 121)), 1.6)
-                self.assertGreater(match.score, .85)
+                # Shiny eggs on the minimap must never be reported as shiny wild kibos.
+                self.assertIsNone(tracker.radar._find_icon(disk))
                 now = 1000 + 90*i
-                streak = 0
                 for snap in self._real_world_frames(original, scale, now, 7):
-                    state = snap.star_compass
-                    streak = streak + 1 if snap.player_known and tracker.radar.has_atlas_fix(snap) else 0
-                    self.assertEqual(state.kibo is not None, streak >= 3)
-                    self.assertEqual(state.sound_edge, streak == 3)
-                self.assertGreaterEqual(streak, 3)
-                self.chime.assert_called_once_with()
-                self.assertLess(math.dist(tracker.radar.position, match.center), 1)
-                self.assertIsNone(state.gps)
-                atlas_confidence = snap.minimap_confidence
-                bearing = map_bearing(match.center[0] - CENTER, match.center[1] - CENTER)
-                self.assertTrue(284 <= bearing <= 290, bearing)
-                self.assertTrue(120 <= state.kibo.angle_deg <= 134, state.kibo.angle_deg)
-                self.assertAlmostEqual(state.kibo.angle_deg, relative_bearing(bearing, heading), delta=.1)
-                arc, sprite, *_ = compass_sprites(state, 1280, 720)
-                self.assertAlmostEqual(arc.rotation, state.kibo.angle_deg)
-                expected = QImage(str(ICON_PATH)).convertToFormat(QImage.Format_ARGB32_Premultiplied)
-                self.assertEqual(sprite.image, expected.scaledToHeight(sprite.image.height(), Qt.SmoothTransformation))
+                    self.assertIsNone(snap.star_compass.kibo)
+                    self.assertFalse(snap.star_compass.sound_edge)
+                    self.assertTrue(snap.star_compass.is_empty)
+                self.chime.assert_not_called()
 
                 negative, _, _, _ = self._real_capture_disk(erased, scale)
                 self.assertIsNone(tracker.radar._find_icon(negative))
-                negative_locked = 0
-                for snap in self._real_world_frames(erased, scale, now + 30, 12):
-                    self.assertIsNone(tracker.radar.pending)
-                    idle = snap.star_compass
-                    negative_locked += int(tracker.radar.last_frame == snap.frame_id)
-                    self.assertTrue(idle.is_empty)
-                    self.assertEqual(list(compass_sprites(idle, 1280, 720)), [])
-                    if negative_locked == 8:
-                        break
-                self.assertEqual(negative_locked, 8)
+                for snap in self._real_world_frames(erased, scale, now + 30, 5):
+                    self.assertTrue(snap.star_compass.is_empty)
                 self.chime.assert_not_called()
-
-                x, y, w, h = match.box
-                row = dict(scale=scale, disk_hit=match.center, source_hit=source_hit.tolist(),
-                           source_box=[*(origin + np.array([x, y]) * step), *(np.array([w, h]) * step)],
-                           source_disk_center=(origin + (CENTER + .5) * step - .5).tolist(),
-                           source_usable_radius=(tracker.radar.config.usable_radius_px * step).tolist(),
-                           score=match.score, view_deg=heading, bearing_deg=bearing,
-                           relative_deg=state.kibo.angle_deg, distance_m=state.kibo.distance_m,
-                           atlas_confidence=atlas_confidence, confirm_frame=3, negative_frames=8,
-                           negative_locked_frames=negative_locked, negative_candidates=0)
-                measurements.append(row)
-                if scale == 1:
-                    self.assertTrue(save_real_calibration(self.review / "real-minimap-calibration.png",
-                                                          original, erased, row, state))
-        (self.review / "real-minimap-calibration.json").write_text(
-            json.dumps(measurements, indent=2), encoding="utf-8")
 
     def test_real_fading_cone_rotates_and_survives_central_occlusion(self):
         image = cv2.imdecode(np.fromfile(REAL_MINIMAP, np.uint8), cv2.IMREAD_COLOR)
@@ -640,16 +627,28 @@ class CompassIntegrationTests(unittest.TestCase):
         background, _, _, _ = self._real_capture_disk(erase_real_egg(original), 1)
         for fraction in (.95, .98):
             for angle in (270, 285, 315):
-                with self.subTest(radius=fraction, angle=angle):
+                with self.subTest(kind="egg_ignored", radius=fraction, angle=angle):
                     theta = math.radians(angle)
                     center = tuple(round(CENTER + fraction * CENTER * d)
                                    for d in (math.sin(theta), -math.cos(theta)))
-                    radar = SpecialKiboRadar()
-                    disk = native_stamp(background.copy(), center, 34, raw=False, sprite=EGG_TEMPLATE_PATH)
-                    disk[radar.disk_mask == 0] = background[radar.disk_mask == 0]
+                    egg_radar = SpecialKiboRadar()
+                    egg_disk = native_stamp(background.copy(), center, 34, raw=False, sprite=EGG_TEMPLATE_PATH)
+                    egg_disk[egg_radar.disk_mask == 0] = background[egg_radar.disk_mask == 0]
                     for n in range(3):
-                        self.assertEqual(radar.observe(replace(LOCK, frame_id=n), disk, .1*n), n == 2)
-                    self.assertLess(math.dist(radar.position, center), 2)
+                        self.assertFalse(egg_radar.observe(replace(LOCK, frame_id=n), egg_disk, .1*n))
+                    self.assertIsNone(egg_radar.position)
+
+            for angle in (255, 270, 285):
+                with self.subTest(kind="kibo_detected", radius=fraction, angle=angle):
+                    theta = math.radians(angle)
+                    center = tuple(round(CENTER + fraction * CENTER * d)
+                                   for d in (math.sin(theta), -math.cos(theta)))
+                    kibo_radar = SpecialKiboRadar()
+                    kibo_disk = native_stamp(background.copy(), center, 34, raw=False, sprite=ICON_PATH)
+                    kibo_disk[kibo_radar.disk_mask == 0] = background[kibo_radar.disk_mask == 0]
+                    for n in range(3):
+                        self.assertEqual(kibo_radar.observe(replace(LOCK, frame_id=n), kibo_disk, .1*n), n == 2)
+                    self.assertLess(math.dist(kibo_radar.position, center), 2)
 
     def test_terrain_flank_does_not_override_real_player_chevron(self):
         source = Path(__file__).with_name("fixtures") / "minimap_tristate_gt.bin"
@@ -710,11 +709,12 @@ class CompassIntegrationTests(unittest.TestCase):
     def test_cpu_and_gpu_coast_feed_fresh_real_disks_without_gps(self):
         self.db.update_filters(overlay_minimap_gps_enabled=False)
         original = cv2.imdecode(np.fromfile(REAL_MINIMAP, np.uint8), cv2.IMREAD_COLOR)
-        for n, snap in enumerate(self._real_world_frames(original, 1., 200., 12)):
+        with_kibo = native_stamp(erase_real_egg(original), (71, 121), 34, raw=False, sprite=ICON_PATH)
+        for n, snap in enumerate(self._real_world_frames(with_kibo, 1., 200., 12)):
             if snap.player_known and self.engine._compass.radar.has_atlas_fix(snap):
                 break
         self.assertEqual(self.engine._compass.radar.hits, 1)
-        roi, (w, h), _ = scaled_real_hud(original, 1.)
+        roi, (w, h), _ = scaled_real_hud(with_kibo, 1.)
         frame = np.zeros((h, w, 3), np.uint8)
         sub = cv2.resize(frame[:, :, 1], (w//4, h//4), interpolation=cv2.INTER_AREA)
         tracker = self.engine._compass
@@ -753,8 +753,8 @@ class CompassIntegrationTests(unittest.TestCase):
             self.assertFalse(tracker.radar.has_recent_fix(changed, last_fix+.61))
 
     def test_invalid_or_transparent_icon_logs_and_draws_visible_fallback(self):
-        empty = QImage(8, 8, QImage.Format_ARGB32_Premultiplied)
-        empty.fill(Qt.transparent)
+        empty = QImage(8, 8, QImage.Format.Format_ARGB32_Premultiplied)
+        empty.fill(Qt.GlobalColor.transparent)
         path = self.temp / "transparent.png"
         self.assertTrue(empty.save(str(path)))
         for invalid in (path, self.temp / "missing.png"):
@@ -780,15 +780,15 @@ class CompassIntegrationTests(unittest.TestCase):
         hub = ControlHubWindow(self.db, self.engine, self.gps, web_port=49199, tray_enabled=False)
         self.addCleanup(hub.close)
         hub.show()
-        hub.select_tab(0)
+        hub.select_tab(3)
         self.app.processEvents()
-        for key, title in (("star_compass_enabled", "周身星弧罗盘"), ("special_kibo_radar_enabled", "特殊奇波方向提示")):
+        for key, title in (("star_compass_enabled", "星弧罗盘"), ("special_kibo_radar_enabled", "特殊奇波方向提示")):
             self.assertEqual(hub.switches[key].accessibleName(), title)
             self.assertTrue(hub.switches[key].isVisible())
         self.assertTrue(hub.grab().save(str(self.review / "control-hub.png")))
 
         def click(key):
-            QTest.mouseClick(hub.switches[key], Qt.LeftButton)
+            QTest.mouseClick(hub.switches[key], Qt.MouseButton.LeftButton)
             self.app.processEvents()
             return self.engine.get_snapshot().star_compass
 
@@ -895,9 +895,9 @@ class CompassIntegrationTests(unittest.TestCase):
             self.assertLess(arc[:, :3].max(), arc.max() // 5)
             self.assertEqual(arc[0].sum(), 0)
         # The review image uses a clean shipped illustration, without any baked HUD.
-        scene = QImage(str(STATIC_DIR / "assets/sifria_bg.jpg")).scaled(1792,1008,Qt.KeepAspectRatioByExpanding,Qt.SmoothTransformation)
+        scene = QImage(str(STATIC_DIR / "assets/sifria_bg.jpg")).scaled(1792,1008,Qt.AspectRatioMode.KeepAspectRatioByExpanding,Qt.TransformationMode.SmoothTransformation)
         scene = scene.copy(scene.width()-1280,(scene.height()-720)//2,1280,720)
-        review = QImage(2560, 770, QImage.Format_RGB32)
+        review = QImage(2560, 770, QImage.Format.Format_RGB32)
         review.fill(QColor("#112029"))
         painter = QPainter(review)
         painter.setPen(QColor("#EBF9F6"))
@@ -909,7 +909,7 @@ class CompassIntegrationTests(unittest.TestCase):
         painter.drawImage(1280, 50, layer)
         painter.end()
         self.assertTrue(review.save(str(self.review / "star-compass-comparison.png")))
-        detail = review.copy(1280+460, 50+220, 320, 125).scaledToWidth(960, Qt.SmoothTransformation)
+        detail = review.copy(1280+460, 50+220, 320, 125).scaledToWidth(960, Qt.TransformationMode.SmoothTransformation)
         self.assertTrue(detail.save(str(self.review / "star-compass-detail.png")))
         self.assertTrue(layer.save(str(self.review / "compass-layer.png")))
         (self.review / "pixel-metrics.json").write_text(json.dumps(dict(
@@ -940,6 +940,27 @@ class CompassIntegrationTests(unittest.TestCase):
         self.assertFalse(ink[300:420, 580:700].any())
         self.assertGreater(np.count_nonzero(ink), np.count_nonzero(pixels(canvas(plain))[:, :, 3] > 0))
 
+    def test_kibo_chime_plays_synthesized_memory_wav_instead_of_system_alert(self):
+        import io
+        import wave
+        import winsound
+        from run_overlay import _build_kibo_chime_wav, play_kibo_chime
+
+        wav_bytes = _build_kibo_chime_wav()
+        self.assertTrue(wav_bytes.startswith(b"RIFF"))
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual((wf.getnchannels(), wf.getsampwidth(), wf.getframerate()), (1, 2, 22050))
+            self.assertGreater(wf.getnframes(), 4000)
+            pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+        self.assertGreater(int(np.max(np.abs(pcm))), 2000)
+        self.assertLess(int(np.max(np.abs(pcm))), 25000)
+        with patch.object(winsound, "PlaySound") as play_mock:
+            play_kibo_chime()
+        play_mock.assert_called_once_with(
+            wav_bytes,
+            winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NOSTOP,
+        )
+
     def test_real_qt_widget_and_offscreen_d3d11_match_at_multiple_sizes(self):
         snap = replace(LOCK, star_compass=DEMO)
         ctrl = D3D11FrameLockedOverlay(self.db, self.engine, web_port=49199, gps=self.gps)
@@ -959,8 +980,8 @@ class CompassIntegrationTests(unittest.TestCase):
             overlay.resize(w, h)
             overlay._compass_smoother.sample(snap, self.db, time.perf_counter() - .25)
             with patch.object(self.engine, "get_snapshot", return_value=snap), patch.object(overlay, "_paint_overworld_minimal_indicator"):
-                qt_layer = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-                qt_layer.fill(Qt.transparent)
+                qt_layer = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+                qt_layer.fill(Qt.GlobalColor.transparent)
                 overlay.render(qt_layer)
             with patch.object(ctrl, "_append_overworld_minimap_gps_instances"), patch.object(ctrl, "_append_overworld_indicator"):
                 rows = ctrl.build_gpu_instances(baker, snap, w, h)
@@ -980,7 +1001,7 @@ class CompassIntegrationTests(unittest.TestCase):
                                      mean_color_error_255=round(color_error,2)))
             self.assertEqual(int(gpu.render_offscreen_bgra(w, h, False, None)[:, :, 3].sum()), 0)
             if w == 1280:
-                rendered = QImage(native.data, w, h, native.strides[0], QImage.Format_ARGB32_Premultiplied)
+                rendered = QImage(native.data, w, h, native.strides[0], QImage.Format.Format_ARGB32_Premultiplied)
                 self.assertTrue(rendered.save(str(self.review / "d3d11-layer.png")))
         (self.review / "d3d11-metrics.json").write_text(
             json.dumps(dict(adapter=gpu.adapter_name, comparisons=measurements), indent=2), encoding="utf-8")

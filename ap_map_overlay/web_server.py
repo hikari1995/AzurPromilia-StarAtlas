@@ -6,17 +6,22 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
+from . import feature_modules as modules
+from . import update_checker
 from . import workshop_client as workshop
+from .modules import detect_radius as detect_radius_mod
+from .modules import workshop_author as workshop_author_mod
 from .database import FILTER_GROUPS, MapDatabase, RAW_APBM_DIR
 from .gps_router import GpsNavigator
 from .hotkeys import skip_with_toast
+from .profiles import MODULE_SETTINGS
 from .vision_engine import VisionEngine
 
-from .app_meta import APP_NAME, APP_VERSION, STATIC_DIR, metadata
+from .app_meta import APP_NAME, APP_VERSION, STATIC_DIR, format_release_notes, metadata
 ICONS_DIR = RAW_APBM_DIR / "maps" / "poi" / "icons"
 
 
@@ -28,8 +33,17 @@ class FilterUpdateReq(BaseModel):
     minimap_lane_opacity: float | None = Field(None, strict=True)
     star_compass_enabled: bool | None = None
     special_kibo_radar_enabled: bool | None = None
+    quiet_hud_enabled: bool | None = Field(None, strict=True)
+    sweep_footprint_enabled: bool | None = Field(None, strict=True)
+    sweep_footprint_radius_m: float | None = Field(None, strict=True)
+    gps_follow_mode: str | None = None
+    star_compass_radius_scale: float | None = Field(None, strict=True)
+    star_compass_offset_y: int | None = Field(None, strict=True)
+    kibo_center_alert_enabled: bool | None = Field(None, strict=True)
     active_groups: list[str] | None = None
     selected_kibo_species: list[str] | None = None
+    selected_collect_items: list[str] | None = None
+    collect_display_mode: str | None = None
     show_routes: bool | None = None
     hide_done: bool | None = None
     auto_verify_kibo_puzzle: bool | None = None
@@ -54,10 +68,50 @@ class GpsAddReq(BaseModel):
     snap: bool = True
     poi_id: str | None = None
     fork_if_completed: bool = True
+    new_segment: StrictBool = False
 
 
 class GpsActiveReq(BaseModel):
     index: int
+
+
+class GpsEditingReq(BaseModel):
+    enabled: StrictBool = Field(validation_alias=AliasChoices("enabled", "editing", "editing_mode"))
+    client_id: StrictStr = Field("default", max_length=64)
+
+
+class GpsEditReq(BaseModel):
+    gps_version: StrictInt | None = None
+
+
+class GpsSegmentBreakReq(GpsEditReq):
+    enabled: StrictBool = True
+
+
+class GpsSegmentSelectReq(GpsEditReq):
+    segment_id: StrictInt
+
+
+class GpsRenameReq(GpsEditReq):
+    name: StrictStr = Field(validation_alias=AliasChoices("name", "new_name"))
+
+
+class GpsDeleteWaypointReq(GpsEditReq):
+    index: StrictInt
+
+
+class GpsPointReq(GpsEditReq):
+    npx: StrictFloat
+    npy: StrictFloat
+    snap: StrictBool = False
+
+
+class GpsMoveReq(GpsPointReq):
+    index: StrictInt
+
+
+class GpsInsertReq(GpsPointReq):
+    after_index: StrictInt
 
 
 class GpsNewRouteReq(BaseModel):
@@ -94,11 +148,12 @@ def create_web_app(
     @app.middleware("http")
     async def no_cache_headers(request: Request, call_next: Any) -> Response:
         origin = request.headers.get("origin")
-        if request.url.path.startswith("/api/workshop/") and (
+        if request.url.path.startswith(("/api/workshop/", "/api/footprint")) and (
             request.headers.get("sec-fetch-site") == "cross-site"
             or (origin and origin != str(request.base_url).rstrip("/"))
         ):
-            resp = JSONResponse({"ok": False, "error": "请从本地星图打开工坊"}, status_code=403)
+            message = "请从本地星图打开工坊" if request.url.path.startswith("/api/workshop/") else "请从本地星图操作"
+            resp = JSONResponse({"ok": False, "error": message}, status_code=403)
         else:
             resp = await call_next(request)
         if request.url.path == "/" or request.url.path.startswith(("/static", "/api")):
@@ -110,10 +165,12 @@ def create_web_app(
     @app.get("/", response_class=HTMLResponse)
     async def index_page() -> HTMLResponse:
         html_p = STATIC_DIR / "index.html"
+        mod_mtimes = [p.stat().st_mtime for p in (STATIC_DIR / "modules").glob("*") if p.is_file()] if (STATIC_DIR / "modules").is_dir() else []
         v = str(int(max(
             html_p.stat().st_mtime,
             (STATIC_DIR / "style.css").stat().st_mtime if (STATIC_DIR / "style.css").exists() else 0,
             (STATIC_DIR / "app.js").stat().st_mtime if (STATIC_DIR / "app.js").exists() else 0,
+            *mod_mtimes,
         )))
         content = html_p.read_text(encoding="utf-8").replace("__ASSET_VER__", f"{boot_ts}_{v}")
         return HTMLResponse(
@@ -175,12 +232,18 @@ def create_web_app(
             "areas": areas_meta,
             # The base outdoor minimap clips at 85 HUD pixels, each covering 0.58 m.
             "minimap_detect_radius_m": 85.0 * 0.58,
+            "detect_radius_config": detect_radius_mod.bootstrap_payload(),
             "lane_half_width_m": _LANE_HALF_M,
+            "feature_modules": modules.active_flags(),
+            "feature_module_catalog": modules.module_catalog(),
             "workshop_rules": {"tags": workshop.TAGS, "fields": workshop.FIELDS, "content": workshop.CONTENT_RULES},
             "filter_groups": FILTER_GROUPS,
             "kibo_species_by_area": db.kibo_species_by_area,
+            "collect_items_by_area": db.collect_items_by_area,
             "state_version": db.state_version,
             **metadata(),
+            "release_notes": format_release_notes(),
+            "update_available": update_checker.get_cached_update(db),
             "filters": db.get_filter_state(),
             "stats": db.stats_summary(),
         })
@@ -220,13 +283,16 @@ def create_web_app(
             filters = db.get_filter_state()
             revision = db.profile_revision
             stats = None if unchanged else db.stats_summary(target_aid)
+            footprint = db.footprint_tracker.summary(target_aid) if modules.is_enabled("sweep_footprint") else {}
 
         payload: dict[str, Any] = {
             **metadata(),
+            "update_available": update_checker.get_cached_update(db),
             "filters": filters,
             "state_version": cur_ver,
             "profile_revision": revision,
             "profile_name": profile_name,
+            **footprint,
             "unchanged": unchanged,
             "area_id": target_aid,
             "gps": gps_nav.to_api_dict(),
@@ -275,9 +341,40 @@ def create_web_app(
     async def api_get_filters() -> JSONResponse:
         return JSONResponse({**metadata(), "filters": db.get_filter_state(), "state_version": db.state_version})
 
+    @app.post("/api/update/check")
+    def api_check_update() -> JSONResponse:
+        res = update_checker.check_for_update(db, automatic=False)
+        return JSONResponse({
+            "ok": True,
+            "status": res.status,
+            "current_version": APP_VERSION,
+            "update_available": update_checker.get_cached_update(db),
+        })
+
     def check_revision(revision):
         if revision is not None and revision != db.profile_revision:
             raise HTTPException(status_code=409, detail="账号已切换，请刷新后重试")
+
+    def check_footprint(area_id, revision):
+        if not modules.is_enabled("sweep_footprint") or (area_id is not None and area_id not in db.areas):
+            raise HTTPException(status_code=404, detail="足迹图层或区域不可用")
+        check_revision(revision)
+
+    @app.get("/api/footprint")
+    def api_footprint(area_id: int, profile_revision: int | None = None):
+        with db.profile_access():
+            check_footprint(area_id, profile_revision)
+            tracker, revision = db.footprint_tracker, db.profile_revision
+        result = tracker.snapshot(area_id)
+        check_revision(revision)
+        return JSONResponse({**result, "profile_revision": revision})
+
+    @app.post("/api/footprint/clear")
+    def api_clear_footprint(area_id: int | None = None, profile_revision: int | None = None):
+        with db.profile_access():
+            check_footprint(area_id, profile_revision)
+            db.clear_footprint(area_id)
+            return {"ok": True, "footprint_version": db.footprint_tracker.version}
 
     # Synchronous handlers use FastAPI's thread pool. A slow Worker must never
     # stall the map's live polling or hold the account lock during network I/O.
@@ -312,12 +409,31 @@ def create_web_app(
             snapshot = workshop.activate_route(db, gps_nav, result["route"])
         return {"ok": True, "downloads": result.get("downloads"), "gps": snapshot.to_api_dict()}
 
+    @app.get("/api/workshop/mine")
+    def workshop_mine(page: int = 1, limit: int = 50):
+        return workshop_author_mod.list_my_routes(db, page=page, limit=limit)
+
+    @app.put("/api/workshop/routes/{route_id}")
+    def workshop_author_update(route_id: str, payload: dict, profile_revision: int | None = None):
+        with db.profile_access():
+            check_revision(profile_revision)
+            snapshot = gps_nav.get_snapshot()
+        return workshop_author_mod.update_my_route(db, route_id, payload, snapshot=snapshot)
+
+    @app.delete("/api/workshop/routes/{route_id}")
+    def workshop_author_delete(route_id: str):
+        return workshop_author_mod.delete_my_route(db, route_id)
+
     @app.post("/api/filters")
     async def api_update_filters(req: FilterUpdateReq, profile_revision: int | None = None) -> JSONResponse:
         with db.profile_access():
             check_revision(profile_revision)
             try:
-                db.update_filters(**req.model_dump(exclude_none=True))
+                changes = req.model_dump(exclude_none=True)
+                for module_id, fields in MODULE_SETTINGS.items():
+                    if changes.keys() & fields.keys() and not modules.is_enabled(module_id):
+                        raise HTTPException(status_code=404, detail="功能未启用")
+                db.update_filters(**changes)
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
             return JSONResponse({"ok": True, **metadata(), "filters": db.get_filter_state(), "state_version": db.state_version})
@@ -359,22 +475,86 @@ def create_web_app(
             return JSONResponse({"ok": True, "interactive": state})
         return JSONResponse({"ok": False, "interactive": False})
 
+    def gps_gate(module_id: str):
+        # Check on each request, including requests with invalid or missing fields.
+        def check():
+            if not modules.is_enabled(module_id):
+                raise HTTPException(status_code=404, detail="该路线模块未启用")
+        return [Depends(check)]
+
+    def gps_change(operation, *args, **kwargs) -> JSONResponse:
+        try:
+            state = operation(gps_nav, *args, **kwargs)
+        except (ValueError, IndexError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="路线保存失败，请检查本地存档目录") from exc
+        return JSONResponse({"ok": True, "gps": state.to_api_dict()})
+
+    @app.post("/api/gps/reverse", dependencies=gps_gate("route_reverse"))
+    async def api_gps_reverse() -> JSONResponse:
+        from .modules.route_reverse import reverse_route_state
+        return gps_change(reverse_route_state)
+
+    @app.post("/api/gps/editing", dependencies=gps_gate("route_editing"))
+    async def api_gps_editing(req: GpsEditingReq) -> JSONResponse:
+        gps_nav.set_editing_mode(req.enabled, source="web:" + req.client_id)
+        return JSONResponse({"ok": True, "editing": gps_nav.editing_mode})
+
+    @app.post("/api/gps/rename", dependencies=gps_gate("route_editing"))
+    async def api_gps_rename(req: GpsRenameReq) -> JSONResponse:
+        from .modules.route_editing import rename_route
+        return gps_change(rename_route, **req.model_dump())
+
+    @app.post("/api/gps/waypoint/move", dependencies=gps_gate("route_editing"))
+    async def api_gps_move(req: GpsMoveReq) -> JSONResponse:
+        from .modules.route_editing import move_waypoint
+        return gps_change(move_waypoint, **req.model_dump())
+
+    @app.post("/api/gps/waypoint/delete", dependencies=gps_gate("route_editing"))
+    async def api_gps_delete_waypoint(req: GpsDeleteWaypointReq) -> JSONResponse:
+        from .modules.route_editing import delete_waypoint
+        return gps_change(delete_waypoint, **req.model_dump())
+
+    @app.post("/api/gps/waypoint/insert", dependencies=gps_gate("route_editing"))
+    async def api_gps_insert(req: GpsInsertReq) -> JSONResponse:
+        from .modules.route_editing import insert_waypoint
+        return gps_change(insert_waypoint, **req.model_dump())
+
+    @app.post("/api/gps/segment/break", dependencies=gps_gate("route_segments"))
+    async def api_gps_segment_break(req: GpsSegmentBreakReq | None = None) -> JSONResponse:
+        from .modules.route_segments import break_segment
+        return gps_change(break_segment, **(req or GpsSegmentBreakReq()).model_dump())
+
+    @app.post("/api/gps/segment/select", dependencies=gps_gate("route_segments"))
+    async def api_gps_segment_select(req: GpsSegmentSelectReq) -> JSONResponse:
+        from .modules.route_segments import select_segment
+        return gps_change(select_segment, **req.model_dump())
+
     @app.post("/api/gps/add")
     async def api_gps_add(req: GpsAddReq) -> JSONResponse:
+        if req.new_segment and not modules.is_enabled("route_segments"):
+            raise HTTPException(status_code=404, detail="路线分段模块未启用")
         if req.area_id not in db.areas and not (req.poi_id and req.poi_id in db.poi_by_id):
             raise HTTPException(status_code=400, detail="Invalid area")
-        was_completed = gps_nav.get_snapshot().completed
+        previous = gps_nav.get_snapshot()
+        if (req.new_segment or previous.segment_break_pending) and modules.is_enabled("route_segments"):
+            area = db.poi_by_id[req.poi_id].area_id if req.poi_id and req.poi_id in db.poi_by_id else req.area_id
+            if previous.area_id is not None and previous.area_id != area:
+                raise HTTPException(status_code=400, detail="请在当前路线所在地图添加分段")
         if req.poi_id and req.poi_id in db.poi_by_id:
             p = db.poi_by_id[req.poi_id]
             wp = gps_nav.add_waypoint_world(
-                p.area_id, p.world_x, p.world_z, label=p.name, poi_id=p.id, fork_if_completed=req.fork_if_completed
+                p.area_id, p.world_x, p.world_z, label=p.name, poi_id=p.id,
+                fork_if_completed=req.fork_if_completed, new_segment=req.new_segment,
             )
         else:
             snap_r = 28.0 if req.snap else 0.0
             wp = gps_nav.add_waypoint_native(
-                req.area_id, req.npx, req.npy, snap_poi_radius_px=snap_r, visible_only=True, fork_if_completed=req.fork_if_completed
+                req.area_id, req.npx, req.npy, snap_poi_radius_px=snap_r, visible_only=True,
+                fork_if_completed=req.fork_if_completed, new_segment=req.new_segment,
             )
-        if was_completed and req.fork_if_completed:
+        if previous.completed and req.fork_if_completed and gps_nav.get_snapshot().route_id != previous.route_id:
             cur_s = gps_nav.get_snapshot()
             engine.push_toast(f"已开启独立新线 · {cur_s.route_name}", "上一条完赛路线已自动保存，可随时切回重跑", kind="gps_step")
         return JSONResponse({"ok": wp is not None, "gps": gps_nav.to_api_dict()})

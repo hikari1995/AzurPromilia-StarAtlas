@@ -113,7 +113,7 @@ def main() -> None:
         bad_digit_names = [
             p.name for v in db.pois_by_area.values() for p in v if any(tag in p.name for tag in ("玩法 ", "GJ1", "测试玩法")) or p.name.isdigit()
         ]
-        assert total_pois == 12942 and total_puzzles == 177
+        assert total_pois == 12239 and total_puzzles == 174
         assert len(all_bosses) == 27 and all(p.icon_rel in BOSS_PORTRAIT_ICONS.values() for p in all_bosses)
         assert len(bad_digit_names) == 0, f"Unpacker raw ID names leaked: {bad_digit_names[:5]}"
         print(
@@ -453,7 +453,7 @@ def main() -> None:
         )
 
         # [PASS 15] RTX 3080 D3D11 + HLSL Shader Model 5.0 Frame-Locked GPU Pipeline Verification!
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtWidgets import QApplication
         from ap_map_overlay.d3d11_compositor import D3D11GpuEngine
         from ap_map_overlay.gpu_overlay_controller import D3D11FrameLockedOverlay, GpuSpriteBaker
 

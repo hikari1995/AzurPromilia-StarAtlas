@@ -1,6 +1,6 @@
 <div align="center">
   <img src="ap_map_overlay/static/assets/lumi_icon.png" width="96" height="96" alt="StarAtlas Icon" />
-  <h1>StarAtlas (星图) v1.1.1 — Azur Promilia Visual Map Overlay</h1>
+  <h1>StarAtlas (星图) v1.2.0 — Azur Promilia Visual Map Overlay</h1>
   <p><b>Free, Open-Source, Pure Computer-Vision Desktop Map & Minimap GPS Overlay for <i>Azur Promilia</i></b></p>
   <p>
     <a href="README.md">简体中文</a> ·
@@ -19,6 +19,18 @@
 > - **NO process injection · NO memory reading · NO game file modification · NO automated inputs/macros.**
 > - StarAtlas works strictly by reading the game window via standard Windows graphics APIs (WGC / DXGI / PrintWindow) and drawing markers on a separate transparent D3D11 overlay window.
 > - **Language Note**: The desktop UI is currently in Simplified Chinese (multi-language UI / i18n is planned — translation PRs are very welcome!). Because big-map tracking and minimap localization rely purely on **terrain image matching (zero OCR)**, core overlay tracking works across client languages.
+
+## What's New in v1.2.0 (2026-12-16)
+
+- **54 Native Collectible Icons & Single-Point / Dense-Zone Dual Modes**: Filter ores, herbs, and flowers with authentic game icons and switch seamlessly between exact individual nodes and aggregated high-yield cluster zones (synced across Web Atlas, Control Hub, and in-game `M` Big Map). Cleaned 105 internal camera debug nodes and completed reading collectibles (`12,239` verified POIs).
+- **Advanced Route Editing, Teleport Segments & 50m/80m/100m Detection Radius**: One-click **Route Reverse** for any preset/workshop/custom route, local renaming, **drag-to-move waypoints**, **`Alt + Left-Click` segment line insertion**, right-click single-waypoint deletion, and **Teleport Segment Breaks** (multi-color disconnected runs without cross-map clutter).
+- **Sweep Footprint Fog-Clearing, Tuned 165Hz Star Compass & Center Kibo Alert**: Automatically tints explored corridors on the big map and drops backtrack diamonds where rare/special Kibos appeared; customize Star Compass **radius & vertical offset**, plus a gentle 2.4s top-center Kibo alert banner and crystal chime (suppressing mount/HUD static false positives).
+- **Web Slide-Out `⚙` Overlay Settings Drawer, 3 Follow Modes & Quiet HUD**: Control every in-game overlay setting directly from your second-screen browser (`Strict 10.5m` / `Relaxed 32m` / `Free roam`), plus **Quiet Pure HUD** mode for clean screenshots.
+- **Workshop "My Uploads" Management & PyQt6 Upgrade (Intel iGPU Crash Fix)**: Edit titles/notes, replace route stops, or delete your own published Workshop routes using anonymous local credentials; upgraded desktop UI to **PyQt6** bypassing `Direct3DCreate9 / d3d9on12` probing to eliminate Intel Iris Xe / Arc startup crashes, with automatic Web-Hub fallback and single-instance wakeup.
+
+| Collectibles Atlas: Single Points vs. Dense Zones | Route Editing, Teleport Segments & 80m Radius |
+| :---: | :---: |
+| ![Collectibles Modes](docs/images/v120_collect_modes.jpg) | ![Route Segments](docs/images/v120_route_segments.jpg) |
 
 ## Highlights in v1.1.x
 
@@ -55,7 +67,7 @@ A lightweight, non-intrusive 165Hz arc around your character points to the next 
 ## Core Features
 
 - **Invisible During Exploration, Instant on Press `M`**: No cluttered floating map windows blocking your scenery. Press `M` to open the in-game big map and markers lock on smoothly at up to 165Hz via native D3D11/DirectComposition; close the map and everything vanishes immediately.
-- **12,942 Offline Points Across 3 Major Regions**: Includes chests, Kibo puzzles, challenges, Astraxioms, Wumis, eggs, 27 native boss portraits, 77 side-quest start points, 149 pixel Kibo habitats, 7 multi-segment farming routes, and 3 daily-chest candidate routes — all stored offline locally.
+- **12,239 Cleaned Offline Points Across 3 Major Regions**: Includes chests, Kibo puzzles, challenges, Astraxioms, Wumis, eggs, 27 native boss portraits, 77 side-quest start points, 149 pixel Kibo habitats, 7 multi-segment farming routes, and 3 daily-chest candidate routes — all stored offline locally.
 - **Two Ways to Draw Routes + Community Workshop**: Quick-draw directly on the in-game big map (`F6`), or open the local HD Web Atlas (`F9`) to search, preview color-coded route segments, draw with 50m radius guides, or browse the opt-in Route Workshop.
 - **Auto Checkpoint Relay & Visual Auto-Checkoff**: Automatically advances to the next waypoint as you pass through, and visually marks completed puzzles/challenges/chests/Wumis in the background. Supports `Alt+E` to mark the nearest POI within 30m and `Ctrl+Alt+Z` to undo.
 - **Multi-Account & Cloud Gaming Ready**: Manage separate progress/filter/hotkey profiles per account with JSON export/import, window pin-on-top, and manual target window binding (with 3-second foreground lock) for cloud gaming or remote desktop setups.
@@ -63,7 +75,7 @@ A lightweight, non-intrusive 165Hz arc around your character points to the next 
 ## Quick Start (Windows 10 / 11)
 
 ### Option 1: Portable Release (Recommended)
-1. Download `AzurPromilia-StarAtlas-v1.1.1-win64.zip` from **[GitHub Releases](../../releases)** and extract the entire folder to a writable directory.
+1. Download `AzurPromilia-StarAtlas-v1.2.0-win64.zip` from **[GitHub Releases](../../releases)** and extract the entire folder to a writable directory.
 2. Run **`蓝色星原领航台.exe`** (UAC admin prompt is requested so hotkeys work reliably when the game runs elevated; if Windows SmartScreen appears for an unsigned indie build, click *More info -> Run anyway*).
 3. Run *Azur Promilia* in **Borderless Windowed** or **Windowed** mode (16:9 / 16:10 / 21:9 supported automatically).
 

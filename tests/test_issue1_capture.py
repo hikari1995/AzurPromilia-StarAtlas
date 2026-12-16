@@ -222,19 +222,23 @@ class OverlayLoopTests(unittest.TestCase):
         self.assertEqual(sum(r[1] is d3d.HWND_TOPMOST for r in moves), 0)
         self.assertGreaterEqual(self.gpu.commit_composition.call_count, 2)
 
-        # If same-band placement cannot stay above the foreground game, atomically promote to HWND_TOPMOST.
+        # If same-band placement cannot stay above the foreground game, atomically promote to HWND_TOPMOST
+        # and keep it sticky on subsequent foreground frames instead of demoting back to NOTOPMOST every frame.
         self.presents.clear()
         self.states.clear()
         self.index = -1
         self.gpu.close.reset_mock()
         self.gpu.commit_composition.reset_mock()
+        # Frame 1: same-band fails (_needs_foreground_raise=True), promotes to topmost;
+        # Frame 2+: already above (_needs_foreground_raise=False), stays sticky without re-demoting or re-promoting.
+        raise_seq = [True, True, True, False, False]
         with patch.object(overlay.D3D11FrameLockedOverlay, "_target_needs_topmost", return_value=False), \
-             patch.object(overlay.D3D11FrameLockedOverlay, "_needs_foreground_raise", return_value=True):
-            self.run_frames(26300, [True], can_place=True)
-        self.assertEqual([s[0]["place_mode"] for s in self.states], ["fg_topmost_fallback"])
+             patch.object(overlay.D3D11FrameLockedOverlay, "_needs_foreground_raise", side_effect=lambda _h: raise_seq.pop(0) if raise_seq else False):
+            self.run_frames(26300, [True, True], can_place=False)
+        self.assertEqual([s[0]["place_mode"] for s in self.states], ["fg_topmost_fallback", "fg_topmost_fallback"])
         moves = [c.args for c in self.ctrl._u32.SetWindowPos.call_args_list]
         self.assertEqual(sum(r[1] is d3d.HWND_TOPMOST for r in moves), 1)
-        self.assertGreaterEqual(self.gpu.commit_composition.call_count, 1)
+        self.assertEqual(self.gpu.commit_composition.call_count, 1)
 
     def test_frame_from_rebound_window_is_discarded(self):
         self.gpu.wgc.acquire_window_viewport.return_value = "unavailable"
@@ -425,18 +429,39 @@ class CapturePrimitiveTests(unittest.TestCase):
         ctrl._hwnd = ov
         ctrl._u32 = ctypes.WinDLL("user32", use_last_error=True)
         ctrl._visible = True
+        ctrl._win11 = False
         self.assertTrue(ctrl._place_background_overlay(target))
         self.assertFalse(ctrl._needs_foreground_raise(target))
 
-        # Visible non-topmost -> topmost promotion hides first and passes SWP_FRAMECHANGED.
+        # On Win10, promoting to HWND_TOPMOST must NOT hide the window first.
+        with patch.object(ctrl._u32, "ShowWindow", wraps=ctrl._u32.ShowWindow) as show_win:
+            ctrl._set_overlay_visible(True, topmost=True, reset_surface=True)
+        show_win.assert_not_called()
+        self.assertTrue(win32gui.IsWindowVisible(ov))
+        self.assertTrue(bool(win32gui.GetWindowLong(ov, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST))
+
+        # Demote back to non-topmost, then test Win11 reset_surface uses SWP_FRAMECHANGED without hiding first.
+        win32gui.SetWindowPos(ov, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+        ctrl._win11 = True
         with patch.object(ctrl._u32, "ShowWindow", wraps=ctrl._u32.ShowWindow) as show_win, \
              patch.object(ctrl._u32, "SetWindowPos", wraps=ctrl._u32.SetWindowPos) as set_pos:
-            ctrl._set_overlay_visible(True, topmost=True)
-        show_win.assert_called_once()
-        self.assertEqual(show_win.call_args.args[1], d3d.SW_HIDE)
+            ctrl._set_overlay_visible(True, topmost=True, reset_surface=True)
+        show_win.assert_not_called()
         self.assertTrue(bool(set_pos.call_args.args[-1] & d3d.SWP_FRAMECHANGED))
         self.assertTrue(win32gui.IsWindowVisible(ov))
         self.assertTrue(bool(win32gui.GetWindowLong(ov, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST))
+
+        # If Windows silently drops WS_EX_TOPMOST on SetWindowPos, explicitly enforce ex-style + SWP_FRAMECHANGED.
+        ctrl._win11 = False
+        with patch.object(win32gui, "GetWindowLong", return_value=0), \
+             patch.object(ctrl._u32, "SetWindowPos", return_value=1) as mock_swp, \
+             patch.object(ctrl._u32, "GetWindowLongPtrW", return_value=0), \
+             patch.object(ctrl._u32, "SetWindowLongPtrW") as mock_set_ex:
+            ctrl._set_overlay_visible(True, topmost=True)
+        mock_set_ex.assert_called_once()
+        self.assertTrue(bool(mock_set_ex.call_args.args[2] & d3d.WS_EX_TOPMOST))
+        self.assertEqual(mock_swp.call_count, 2)
+        self.assertTrue(bool(mock_swp.call_args.args[-1] & d3d.SWP_FRAMECHANGED))
 
     def test_present_returns_signed_hresult(self):
         gpu = d3d.D3D11GpuEngine.__new__(d3d.D3D11GpuEngine)
@@ -456,6 +481,18 @@ class CapturePrimitiveTests(unittest.TestCase):
         with patch.object(d3d, "_vfn") as com:
             self.assertFalse(gpu._recreate_duplication(force=True))
             com.assert_not_called()
+
+    def test_real_windows_build_defeats_appcompat_version_lie(self):
+        # When sys.getwindowsversion is the real C builtin (not patched by a test),
+        # is_win11_or_newer() must consult RtlGetVersion (real_windows_build) so Windows
+        # PCA / AppCompat version-lie shims on an EXE path cannot force Win11 onto the Win10 WDA path.
+        self.assertIs(overlay.sys.getwindowsversion, overlay._NATIVE_GETWINVER)
+        real_b = overlay.diagnostics.real_windows_build()
+        self.assertGreaterEqual(real_b, 10240)
+        with patch.object(overlay.diagnostics, "real_windows_build", return_value=22000):
+            self.assertTrue(overlay.is_win11_or_newer())
+        with patch.object(overlay.diagnostics, "real_windows_build", return_value=19045):
+            self.assertFalse(overlay.is_win11_or_newer())
 
 
 if __name__ == "__main__":

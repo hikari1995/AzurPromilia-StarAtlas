@@ -24,11 +24,28 @@ RAW = Path("raw_apbm")
 ICONS = RAW / "maps/poi/icons"
 STATIC = Path("ap_map_overlay/static")
 KIBO_PIXELS = STATIC / "assets/kibo_pixels"
+COLLECT_ICONS = STATIC / "assets/collect_icons"
+STATIC_MODULES = STATIC / "modules"
 README = "README_发布说明.txt"
-POI_COUNT = 12942
+POI_COUNT = 12239
 PRIVATE_DIRS = {"ops_cloudflare", "state", "logs", "design_reference"}
 PRIVATE_MARKERS = ("ops_cloudflare", "admin_key", "private_secret_")
 PRIVATE_BYTES = tuple(s.encode(enc) for s in PRIVATE_MARKERS for enc in ("ascii", "utf-16-le", "utf-16-be"))
+
+
+SUPPORTED_QT_MINOR_PREFIX = "6.12."
+WIN10_SUPPORTED_OS_GUID = b"8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a"
+
+
+def verify_qt6_runtime():
+    from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
+
+    if not str(QT_VERSION_STR).startswith(SUPPORTED_QT_MINOR_PREFIX):
+        raise ValueError(
+            f"构建环境 Qt 版本为 {QT_VERSION_STR}，未匹配已验证零 D3D9 探测的 {SUPPORTED_QT_MINOR_PREFIX}x 基线；"
+            "升级 Qt 次版本前须先实跑 tests/test_diagnostics.py 的真 Windows 平台 IAT 计数测试。"
+        )
+    return {"qt_version": str(QT_VERSION_STR), "pyqt_version": str(PYQT_VERSION_STR)}
 
 
 def kibo_pixel_files():
@@ -44,11 +61,37 @@ def kibo_pixel_files():
     return files | {KIBO_PIXELS / "manifest.json"}
 
 
+def collect_icon_files():
+    folder = ROOT / COLLECT_ICONS
+    manifest_path = folder / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("发布资源缺少采集物图鉴 manifest.json")
+    files = {COLLECT_ICONS / p.name for p in folder.glob("*.png") if p.is_file()}
+    catalog = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for entry in catalog.values():
+        if entry.get("file") and COLLECT_ICONS / entry["file"] not in files:
+            raise ValueError(f"采集物图鉴引用了缺失的图标：{entry['file']}")
+    return files | {COLLECT_ICONS / "manifest.json"}
+
+
+def static_module_files():
+    folder = ROOT / STATIC_MODULES
+    if not folder.is_dir():
+        return set()
+    return {
+        STATIC_MODULES / p.name
+        for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() in {".js", ".css"}
+    }
+
+
 def manifest():
     files = {STATIC / name for name in ("app.js", "style.css", "index.html", "assets/sifria_bg.jpg",
                                         "assets/lumi_icon.png", "assets/lumi_icon.ico", "assets/special_kibo_compass.png",
                                         "assets/rare_kibo_egg_template.png")}
     files.update(kibo_pixel_files())
+    files.update(collect_icon_files())
+    files.update(static_module_files())
     files.update(RAW / "assets" / name for name in ("app.ico", "app.png", "game_boundary.json", "special_kibo_minimap.png"))
     files.add(RAW / "maps/poi/region-exploration-data.js")
     files.add(RAW / "maps/native/tex_minimap_200000.webp")
@@ -140,7 +183,8 @@ def validate_release(dest, files):
     exe = dest / (APP_NAME + ".exe")
     verify_isolation(dest)
     entries = list(dest.rglob("*"))
-    if sum(not path.is_relative_to(KIBO_PIXELS) for path in files) != 125:
+    if sum(not path.is_relative_to(KIBO_PIXELS) and not path.is_relative_to(COLLECT_ICONS)
+           and not path.is_relative_to(STATIC_MODULES) for path in files) != 125:
         raise ValueError("基础离线资源应为 125 份")
     for rel in files:
         if (ROOT / rel).read_bytes() != (dest / "_internal" / rel).read_bytes():
@@ -154,7 +198,8 @@ def validate_release(dest, files):
     for n in range(struct.unpack_from("<H", ico, 4)[0]):
         w, h, _, _, _, _, size, offset = struct.unpack_from("<BBBBHHII", ico, 6 + n*16)
         expected[w or 256, h or 256] = ico[offset:offset+size]
-    manifest_ok = False
+    manifest_admin_ok = False
+    manifest_win10_guid_ok = False
     with pefile.PE(str(exe), fast_load=True) as pe:
         pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
         resources = {entry.id: entry.directory.entries for entry in pe.DIRECTORY_ENTRY_RESOURCE.entries}
@@ -165,13 +210,22 @@ def validate_release(dest, files):
         group, = resources[14]
         group = payload(group)
         if 24 in resources:
-            manifest_ok = any(b"requireAdministrator" in payload(entry) for entry in resources[24])
+            manifests = [payload(entry) for entry in resources[24]]
+            manifest_admin_ok = any(b"requireAdministrator" in m for m in manifests)
+            manifest_win10_guid_ok = any(WIN10_SUPPORTED_OS_GUID in m.lower() for m in manifests)
         actual = {}
         for n in range(struct.unpack_from("<H", group, 4)[0]):
             w, h, _, _, _, _, _, image_id = struct.unpack_from("<BBBBHHIH", group, 6+n*14)
             actual[w or 256, h or 256] = images[image_id]
-    if not manifest_ok:
+    if not manifest_admin_ok:
         raise ValueError("可执行文件缺少 requireAdministrator 管理员清单，将导致管理员游戏内 F6 / F8 热键被 UIPI 拦截")
+    if not manifest_win10_guid_ok:
+        raise ValueError("可执行文件缺少 Win10/11 supportedOS 清单 GUID，将触发系统旧版兼容层降级")
+    internal_names = [p.name.lower() for p in (dest / "_internal").rglob("*") if p.is_file()]
+    if any("pyqt5" in n or "qt5core" in n or "qt5widgets" in n for n in internal_names):
+        raise ValueError("发布目录混入了旧版 PyQt5 / Qt5 运行库文件")
+    if "qwindows.dll" not in internal_names:
+        raise ValueError("发布目录缺少 Qt6 Windows 平台插件 qwindows.dll")
     sizes = [16, 24, 32, 48, 64, 128, 256]
     if actual != expected or set(actual) != {(n, n) for n in sizes}:
         raise ValueError("可执行文件的露米图标与七档源图不符")
@@ -197,11 +251,12 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--replace", action="store_true", help="校验新包后替换旧的纯发布目录")
     args = parser.parse_args()
+    qt_runtime = verify_qt6_runtime()
     files = manifest()
     dest = ROOT / "dist" / APP_NAME
     if args.check and dest.exists():
         verify_isolation(dest)
-    print(json.dumps({"app": APP_NAME, "version": APP_VERSION, "resource_count": len(files),
+    print(json.dumps({"app": APP_NAME, "version": APP_VERSION, **qt_runtime, "resource_count": len(files),
                       "release_isolation_verified": bool(args.check and dest.exists()),
                       "areas": list(AREA_KEY_TO_ID.values()), "pois": POI_COUNT, "boss_portraits": 27,
                       "routes": 7, "resources": [p.as_posix() for p in files]}, ensure_ascii=False))
@@ -220,10 +275,11 @@ def main():
     work.mkdir(parents=True, exist_ok=False)
     try:
         stage = work / "release" / APP_NAME
-        cmd = [sys.executable, "-m", "PyInstaller", "--onedir", "--windowed", "--uac-admin", "--name", APP_NAME,
+        cmd = [sys.executable, "-m", "PyInstaller", "--onedir", "--windowed", "--noupx", "--uac-admin", "--name", APP_NAME,
                "--workpath", str(work / "work"), "--specpath", str(work),
                "--distpath", str(stage.parent), "--icon", str(ROOT / STATIC / "assets/lumi_icon.ico"),
-               "--collect-submodules", "uvicorn", "--exclude-module", "tests", "--exclude-module", "ops_cloudflare"]
+               "--collect-submodules", "uvicorn", "--exclude-module", "PyQt5",
+               "--exclude-module", "tests", "--exclude-module", "ops_cloudflare"]
         cmd += workshop_hook(work)
         # Stage explicit manifest assets under work/datas so PyInstaller receives a few
         # directory --add-data arguments instead of exceeding Windows' 32 KB command-line limit.

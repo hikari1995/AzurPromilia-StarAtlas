@@ -10,9 +10,39 @@ import re
 from .hotkeys import validate_hotkeys
 
 SCHEMA = "xingtu.profile"
-VERSION = 4
+VERSION = 6
 DEFAULT_LANE_OPACITY = .75
 BEIJING = timezone(timedelta(hours=8))
+
+# The portable schema stays complete even if the receiving installation hides a
+# module. Keep dormant values when saving unrelated changes or switching accounts.
+MODULE_SETTINGS = {
+    "quiet_hud": {"quiet_hud_enabled": False},
+    "sweep_footprint": {"sweep_footprint_enabled": False, "sweep_footprint_radius_m": 50.0},
+    "free_follow_compass": {
+        "gps_follow_mode": "strict",
+        "star_compass_radius_scale": 1.0,
+        "star_compass_offset_y": 0,
+        "kibo_center_alert_enabled": False,
+    },
+}
+MODULE_DEFAULTS = {k: v for fields in MODULE_SETTINGS.values() for k, v in fields.items()}
+
+
+def module_setting(key: str, value):
+    """Validate each setting before changing any part of a profile."""
+    default = MODULE_DEFAULTS[key]
+    if type(default) is float and type(value) in (float, int):
+        if key == "sweep_footprint_radius_m" and value in (50, 100):
+            return float(value)
+        if key == "star_compass_radius_scale" and .70 <= value <= 1.45:
+            return float(value)
+    elif type(value) is type(default):
+        if (type(value) is bool
+                or (key == "gps_follow_mode" and value in ("strict", "relaxed", "free"))
+                or (key == "star_compass_offset_y" and -140 <= value <= 140)):
+            return value
+    raise ValueError(f"设置值超出允许范围或类型不正确（{key}）")
 
 
 def daily_reset_key(now: datetime | None = None) -> str:
@@ -60,7 +90,7 @@ def load_bundle(path: Path, defaults: dict, groups: dict) -> tuple[str, dict]:
     try:
         doc = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique)
         if (not isinstance(doc, dict) or doc.get("schema") != SCHEMA
-                or type(doc.get("version")) is not int or doc["version"] not in (1, 2, 3, VERSION)):
+                or type(doc.get("version")) is not int or not 1 <= doc["version"] <= VERSION):
             raise ValueError("不支持的档案格式或版本")
         name = profile_name(doc["name"])
         settings, progress = doc["settings"], doc["progress"]
@@ -68,6 +98,16 @@ def load_bundle(path: Path, defaults: dict, groups: dict) -> tuple[str, dict]:
             if doc["version"] < 4:
                 settings.setdefault("minimap_lane_opacity", DEFAULT_LANE_OPACITY)
                 settings.setdefault("selected_kibo_species", [])
+            if doc["version"] < 5:
+                settings.setdefault("selected_collect_items", [])
+            for key, default in MODULE_DEFAULTS.items():
+                if doc["version"] < 6:
+                    settings.setdefault(key, default)
+                if key in settings:
+                    settings[key] = module_setting(key, settings[key])
+            settings.setdefault("collect_display_mode", "points")
+            if settings.get("collect_display_mode") not in ("points", "zones"):
+                raise ValueError("采集物显示模式无效")
             if "minimap_lane_opacity" in settings:
                 settings["minimap_lane_opacity"] = lane_opacity(settings["minimap_lane_opacity"])
         if doc["version"] < 3 and isinstance(settings, dict):

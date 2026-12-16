@@ -18,6 +18,8 @@ import cv2
 import numpy as np
 
 from .database import MapDatabase, PROJECT_ROOT
+from .feature_modules import is_enabled
+from .modules import free_follow_compass as follow
 
 
 def _route_sort_key(route_id: str) -> tuple[int, int, str]:
@@ -38,12 +40,15 @@ class GpsWaypoint:
     native_py: float
     label: str = ""
     poi_id: str | None = None
+    segment_id: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.uid, str) or not self.uid or type(self.area_id) is not int:
             raise ValueError("Invalid waypoint identity")
         if not isinstance(self.label, str) or not isinstance(self.poi_id, (str, type(None))):
             raise ValueError("Invalid waypoint label or POI ID")
+        if type(self.segment_id) is not int or self.segment_id < 0:
+            raise ValueError("Invalid segment ID")
         if not all(math.isfinite(v) for v in (self.world_x, self.world_z, self.native_px, self.native_py)):
             raise ValueError("Waypoint coordinates must be finite")
 
@@ -64,6 +69,36 @@ class GpsWaypoint:
         return self.native_py
 
 
+def _canonical_waypoints(points: tuple[GpsWaypoint, ...]) -> tuple[GpsWaypoint, ...]:
+    """Keep existing stored run IDs contiguous, even if reversed with the UI module absent."""
+    previous = None
+    number = -1
+    changed = None
+    for i, point in enumerate(points):
+        if point.segment_id != previous:
+            previous = point.segment_id
+            number += 1
+        if point.segment_id != number:
+            if changed is None:
+                changed = list(points)
+            changed[i] = replace(point, segment_id=number)
+    return tuple(changed) if changed else points
+
+
+def _waypoint_rows(points, for_storage):
+    # A disabled renderer sees the original single-line schema. Keep any real
+    # breaks on disk, even when a cursor update is saved with the module off.
+    segments = is_enabled("route_segments")
+    rows = []
+    for point in points:
+        row = asdict(point)
+        if not segments and not (for_storage and point.segment_id):
+            row.pop("segment_id")
+        row.update(wx=round(point.wx, 2), wz=round(point.wz, 2), npx=round(point.npx, 2), npy=round(point.npy, 2))
+        rows.append(row)
+    return rows
+
+
 @dataclass(frozen=True, slots=True)
 class GpsSavedRoute:
     route_id: str
@@ -71,6 +106,8 @@ class GpsSavedRoute:
     area_id: int
     active_idx: int
     waypoints: tuple[GpsWaypoint, ...]
+    route_reversed: bool = False
+    preset_origin: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.route_id, str) or not self.route_id or not isinstance(self.name, str):
@@ -86,23 +123,17 @@ class GpsSavedRoute:
     def completed(self) -> bool:
         return bool(self.waypoints) and self.active_idx == len(self.waypoints)
 
-    def to_dict(self) -> dict[str, Any]:
-        wp_list = []
-        for w in self.waypoints:
-            d = asdict(w)
-            d["wx"] = round(w.world_x, 2)
-            d["wz"] = round(w.world_z, 2)
-            d["npx"] = round(w.native_px, 2)
-            d["npy"] = round(w.native_py, 2)
-            wp_list.append(d)
+    def to_dict(self, *, for_storage: bool = False) -> dict[str, Any]:
         return {
             "route_id": self.route_id,
             "name": self.name,
+            **({"preset_origin": True} if self.preset_origin else {}),
+            **({"route_reversed": True} if self.route_reversed and (for_storage or is_enabled("route_reverse")) else {}),
             "area_id": self.area_id,
             "active_idx": self.active_idx,
             "completed": self.completed,
             "total_count": len(self.waypoints),
-            "waypoints": wp_list,
+            "waypoints": _waypoint_rows(self.waypoints, for_storage),
         }
 
 
@@ -115,6 +146,13 @@ class GpsSnapshot:
     route_id: str = "route_1"
     route_name: str = "路线 1"
     saved_routes: tuple[GpsSavedRoute, ...] = ()
+    route_reversed: bool = False
+    preset_origin: bool = False
+    segment_break_pending: bool = False
+
+    def as_saved(self) -> GpsSavedRoute:
+        return GpsSavedRoute(self.route_id, self.route_name, self.active_area_id, self.active_idx,
+                             self.waypoints, self.route_reversed, self.preset_origin)
 
     @property
     def area_id(self) -> int | None:
@@ -133,6 +171,24 @@ class GpsSnapshot:
         return self.waypoints[self.active_idx] if self.active_idx < len(self.waypoints) else None
 
     @property
+    def segmented(self) -> bool:
+        return bool(self.waypoints and self.waypoints[-1].segment_id and is_enabled("route_segments"))
+
+    def connected(self, index: int) -> bool:
+        """Is there a drawable edge from station index to its successor?"""
+        return (0 <= index < len(self.waypoints) - 1 and
+                (self.waypoints[index].segment_id == self.waypoints[index + 1].segment_id
+                 or not is_enabled("route_segments")))
+
+    @property
+    def at_transfer(self) -> bool:
+        return 0 < self.active_idx < len(self.waypoints) and not self.connected(self.active_idx - 1)
+
+    def waiting_for_transfer(self, wx: float, wz: float) -> bool:
+        # Resume local guidance within approximately one outdoor radar radius.
+        return self.at_transfer and math.hypot(self.target.wx - wx, self.target.wz - wz) > 50
+
+    @property
     def remaining_m(self) -> float:
         if self.completed or len(self.waypoints) <= 1:
             return 0.0
@@ -142,18 +198,15 @@ class GpsSnapshot:
                 self.waypoints[i + 1].world_x - self.waypoints[i].world_x,
                 self.waypoints[i + 1].world_z - self.waypoints[i].world_z,
             )
-            for i in range(start, len(self.waypoints) - 1)
+            for i in range(start, len(self.waypoints) - 1) if self.connected(i)
         )
 
-    def to_api_dict(self) -> dict[str, Any]:
-        wp_list = []
-        for w in self.waypoints:
-            d = asdict(w)
-            d["wx"] = round(w.world_x, 2)
-            d["wz"] = round(w.world_z, 2)
-            d["npx"] = round(w.native_px, 2)
-            d["npy"] = round(w.native_py, 2)
-            wp_list.append(d)
+    def to_api_dict(self, *, for_storage: bool = False) -> dict[str, Any]:
+        sections = {}
+        if is_enabled("route_segments"):
+            from .modules.route_segments import segment_summaries
+            sections = {"segments": segment_summaries(self.waypoints), "at_transfer": self.at_transfer,
+                        "segment_break_pending": self.segment_break_pending}
         all_routes_summary: list[dict[str, Any]] = []
         if self.waypoints and self.active_area_id is not None:
             all_routes_summary.append({
@@ -187,14 +240,29 @@ class GpsSnapshot:
             "completed": self.completed,
             "remaining_m": round(self.remaining_m, 1),
             "total_count": len(self.waypoints),
-            "waypoints": wp_list,
+            "waypoints": _waypoint_rows(self.waypoints, for_storage),
+            **sections,
             "route_id": self.route_id,
             "route_name": self.route_name,
+            **({"preset_origin": True} if self.preset_origin else {}),
+            **({"route_reversed": True} if self.route_reversed and (for_storage or is_enabled("route_reverse")) else {}),
             "route_slot_index": cur_slot if (self.waypoints or all_routes_summary) else 1,
             "route_slot_count": len(all_routes_summary) + (1 if (not self.waypoints and all_routes_summary) else 0),
-            "saved_routes": [sr.to_dict() for sr in self.saved_routes],
+            "saved_routes": [sr.to_dict(for_storage=for_storage) for sr in self.saved_routes],
             "routes": all_routes_summary,
         }
+
+
+def native_point_in_bounds(area, x, y) -> bool:
+    """Strict interior check in the same native/Z7 spaces used by preset repair."""
+    if not (type(x) in (int, float) and type(y) in (int, float)
+            and 0 <= x < area.projection.width and 0 <= y < area.projection.height):
+        return False
+    boundary = getattr(area, "boundary_z7", None)
+    if not boundary:
+        return True
+    offset = 3072 if area.area_id == 200000 else 0
+    return cv2.pointPolygonTest(np.asarray(boundary, dtype=np.float32), (x + offset, y + offset), False) > 0
 
 
 def safe_native_points(area, points):
@@ -283,10 +351,12 @@ def daily_route(area, chests) -> dict:
     }
 
 
-def _preset_vertices(route: dict, limit: int) -> list[tuple[float, float, str]]:
+def _preset_vertices(route: dict, limit: int) -> list[tuple[float, float, str, int]]:
     """Budgeted Douglas-Peucker. Never interpolate across a stroke boundary."""
-    vertices: list[tuple[float, float, str]] = []
+    vertices: list[tuple[float, float, str, int]] = []
     spans: list[tuple[int, int]] = []
+    segmented = is_enabled("route_segments")
+    sid = 0
     for stroke in route["strokes"]:
         start = len(vertices)
         label = stroke.get("label") or route.get("name", "")
@@ -298,7 +368,9 @@ def _preset_vertices(route: dict, limit: int) -> list[tuple[float, float, str]]:
                 if local_idx == 0:
                     start -= 1  # Both strokes share this checkpoint.
             else:
-                vertices.append((x, y, label))
+                if segmented and vertices and local_idx == 0:
+                    sid += 1
+                vertices.append((x, y, label, sid))
         if len(vertices) > start:
             spans.append((start, len(vertices) - 1))
     if len(vertices) <= limit:
@@ -315,8 +387,8 @@ def _preset_vertices(route: dict, limit: int) -> list[tuple[float, float, str]]:
     def queue_split(lo: int, hi: int) -> None:
         if hi - lo < 2:
             return
-        ax, ay, _ = vertices[lo]
-        bx, by, _ = vertices[hi]
+        ax, ay = vertices[lo][:2]
+        bx, by = vertices[hi][:2]
         dx, dy = bx - ax, by - ay
         length_sq = dx * dx + dy * dy
         best_error, pivot = -1.0, lo
@@ -423,7 +495,11 @@ class _MinimapLane:
     @classmethod
     def build(cls, state: GpsSnapshot, player: _Point, proj, heading_deg: float = 0.0) -> _MinimapLane:
         points = []
-        for wp in state.waypoints[:state.active_idx + 3]:
+        start, end = 0, state.active_idx + 3
+        if state.segmented:
+            from .modules.route_segments import lane_range
+            start, end = lane_range(state)
+        for wp in state.waypoints[start:end]:
             point = (wp.world_x, wp.world_z)
             if not points or math.dist(points[-1], point) > 1e-6:
                 points.append(point)
@@ -442,7 +518,7 @@ class _MinimapLane:
                 ux, uz = math.sin(bearing), math.cos(bearing)
             lead = max(_LANE_LEAD_M, distance + _LANE_HALF_M)
             points = [(x - lead * ux, z - lead * uz), (x + _LANE_LEAD_M * ux, z + _LANE_LEAD_M * uz)]
-        elif state.active_idx == 0:
+        elif state.active_idx == start:
             bx, bz = points[1]
             factor = _LANE_LEAD_M / math.hypot(bx - x, bz - z)
             points.insert(0, (x - (bx - x) * factor, z - (bz - z) * factor))
@@ -509,7 +585,29 @@ class GpsNavigator:
         self._min_seen_dist_m = math.inf
         self._last_player: tuple[float, float] | None = None
         self._lane_context = None
+        self._drawing = None
         self._reset_lane()
+
+    def _drawing_session(self):
+        if self._drawing is None:
+            from .modules.route_editing import DrawingSession
+            self._drawing = DrawingSession()
+        return self._drawing
+
+    def set_editing_mode(self, enabled: bool, *, source: str = "local") -> None:
+        with self._lock:
+            if is_enabled("route_editing"):
+                drawing = self._drawing_session()
+                before = drawing.active()
+                drawing.set(source, enabled)
+                if before != drawing.active():
+                    self._reset_approach()
+                    self._reset_lane()
+
+    @property
+    def editing_mode(self) -> bool:
+        with self._lock:
+            return self._drawing is not None and is_enabled("route_editing") and self._drawing.active()
 
     def _reset_lane(self) -> None:
         self._lane: _MinimapLane | None = None
@@ -523,6 +621,9 @@ class GpsNavigator:
         if context is None:
             # Data-only GPS clients predating the lane option keep the legacy target-only contract.
             context = (getattr(self._db, "minimap_lane_enabled", False), 0)
+        if follow.follow_mode(self._db) == "free":
+            context = (False, context[1])
+        context = (context[0], context[1], self._state.segmented)
         if context != self._lane_context:
             self._reset_lane()
             self._lane_context = context
@@ -576,7 +677,7 @@ class GpsNavigator:
             area, idx, version = data["active_area_id"], data["active_idx"], data["gps_version"]
             if not isinstance(data["waypoints"], list):
                 raise ValueError("Expected a list of waypoints")
-            allowed_keys = {"uid", "area_id", "world_x", "world_z", "native_px", "native_py", "label", "poi_id"}
+            allowed_keys = {"uid", "area_id", "world_x", "world_z", "native_px", "native_py", "label", "poi_id", "segment_id"}
             points = tuple(
                 GpsWaypoint(**{k: v for k, v in row.items() if k in allowed_keys})
                 if isinstance(row, dict)
@@ -612,11 +713,15 @@ class GpsNavigator:
                     GpsWaypoint(**{k: v for k, v in row.items() if k in allowed_keys})
                     for row in sr_raw["waypoints"]
                 )
-                saved_list.append(GpsSavedRoute(sr_id, sr_name, sr_area, sr_idx, sr_pts))
+                saved_list.append(GpsSavedRoute(sr_id, sr_name, sr_area, sr_idx, sr_pts,
+                                                sr_raw.get("route_reversed") is True, sr_raw.get("preset_origin") is True))
             # Repair saved v1.0.1 presets too. Never relocate a hand-drawn route.
-            points = self._repair_preset(route_name, points)
-            saved_list = [replace(r, waypoints=self._repair_preset(r.name, r.waypoints)) for r in saved_list]
-            return GpsSnapshot(version, area, idx, points, route_id, route_name, tuple(saved_list))
+            points = _canonical_waypoints(self._repair_preset(route_name, points))
+            saved_list = [replace(r, waypoints=_canonical_waypoints(self._repair_preset(r.name, r.waypoints)))
+                          for r in saved_list]
+            return GpsSnapshot(version, area, idx, points, route_id, route_name, tuple(saved_list),
+                               data.get("route_reversed") is True, data.get("preset_origin") is True,
+                               bool(points) and data.get("segment_break_pending") is True and is_enabled("route_segments"))
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"Invalid GPS state file {self._path}: {exc}") from exc
 
@@ -655,9 +760,21 @@ class GpsNavigator:
         route_id: str | None = None,
         route_name: str | None = None,
         saved_routes: tuple[GpsSavedRoute, ...] | None = None,
+        route_reversed: bool | None = None,
+        preset_origin: bool | None = None,
+        segment_break_pending: bool | None = None,
     ) -> GpsSnapshot:
         # Caller holds the lock. A failed write leaves both the published revision and cursor intact.
         old = self._state
+        same_route = bool(points) and route_id is None and old.area_id == points[0].area_id
+        if route_reversed is None:
+            route_reversed = same_route and old.route_reversed
+        if preset_origin is None:
+            preset_origin = same_route and old.preset_origin
+        if segment_break_pending is None:
+            segment_break_pending = same_route and points is old.waypoints and old.segment_break_pending
+        if points is not old.waypoints:
+            points = _canonical_waypoints(points)
         new = GpsSnapshot(
             old.gps_version + 1,
             points[0].area_id if points else None,
@@ -666,6 +783,9 @@ class GpsNavigator:
             old.route_id if route_id is None else route_id,
             old.route_name if route_name is None else route_name,
             old.saved_routes if saved_routes is None else saved_routes,
+            route_reversed,
+            preset_origin,
+            segment_break_pending,
         )
         if self._path is not None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -675,7 +795,7 @@ class GpsNavigator:
             )
             try:
                 with tmp:
-                    json.dump(new.to_api_dict(), tmp, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                    json.dump(new.to_api_dict(for_storage=True), tmp, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                 os.replace(tmp.name, self._path)
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
@@ -705,24 +825,29 @@ class GpsNavigator:
     def to_api_dict(self) -> dict[str, Any]:
         return self.get_snapshot().to_api_dict()
 
-    def _append(self, waypoint: GpsWaypoint, *, fork_if_completed: bool = False) -> GpsWaypoint:
+    def _append(self, waypoint: GpsWaypoint, *, fork_if_completed: bool = False, new_segment: bool = False) -> GpsWaypoint:
         with self._lock:
             state = self._state
-            if fork_if_completed and state.completed and state.waypoints and state.active_area_id is not None:
+            editing = self.editing_mode
+            split = (new_segment or state.segment_break_pending) and is_enabled("route_segments")
+            if fork_if_completed and state.completed and not (editing or split) and state.active_area_id is not None:
                 # Automatically archive the finished route cleanly and start an independent route at #1!
-                archived = GpsSavedRoute(
-                    state.route_id, state.route_name, state.active_area_id, state.active_idx, state.waypoints
-                )
+                archived = state.as_saved()
                 kept = tuple(sr for sr in state.saved_routes if sr.route_id != state.route_id) + (archived,)
                 new_id, new_name = self._next_route_identity(
                     GpsSnapshot(state.gps_version, None, 0, (), state.route_id, state.route_name, kept)
                 )
                 self._publish((waypoint,), 0, route_id=new_id, route_name=new_name, saved_routes=kept)
-                return waypoint
-            if state.active_area_id == waypoint.area_id:
-                self._publish((*state.waypoints, waypoint), state.active_idx)
+            elif state.active_area_id == waypoint.area_id:
+                sid = state.waypoints[-1].segment_id + int(split)
+                if sid:
+                    waypoint = replace(waypoint, segment_id=sid)
+                idx = 0 if editing and state.completed and len(state.waypoints) == 1 else state.active_idx
+                self._publish((*state.waypoints, waypoint), idx)
             else:
                 self._publish((waypoint,), 0)
+            if fork_if_completed and len(self._state.waypoints) == 1 and not editing and is_enabled("route_editing"):
+                self._drawing_session().first_added(waypoint.uid)
             return waypoint
 
     def add_waypoint_native(
@@ -735,6 +860,15 @@ class GpsNavigator:
         label: str = "",
         visible_only: bool = False,
         fork_if_completed: bool = False,
+        new_segment: bool = False,
+    ) -> GpsWaypoint:
+        point = self._native_waypoint(area_id, native_px, native_py, snap_poi_radius_px=snap_poi_radius_px,
+                                      label=label, visible_only=visible_only)
+        return self._append(point, fork_if_completed=fork_if_completed, new_segment=new_segment)
+
+    def _native_waypoint(
+        self, area_id: int, native_px: float, native_py: float, *,
+        snap_poi_radius_px: float, label: str = "", visible_only: bool = False,
     ) -> GpsWaypoint:
         proj = self._db.areas[area_id].projection
         poi_id = None
@@ -745,10 +879,13 @@ class GpsNavigator:
             best = snap_poi_radius_px
             act_groups = getattr(self._db, "active_groups", None) if visible_only else None
             selected = set(getattr(self._db, "selected_kibo_species", ())) if visible_only else set()
+            selected_collect = set(getattr(self._db, "selected_collect_items", ())) if visible_only else set()
             for poi in self._db.pois_by_area.get(area_id, ()):
                 if act_groups is not None and hasattr(poi, "group_id") and poi.group_id not in act_groups:
                     continue
-                if selected and getattr(poi, "species", ()) and poi.habitat_species(selected) is None:
+                if visible_only and getattr(poi, "species", ()) and (not selected or poi.habitat_species(selected) is None):
+                    continue
+                if visible_only and getattr(poi, "group_id", "") == "collect" and (not selected_collect or poi.name not in selected_collect):
                     continue
                 distance = math.hypot(poi.native_px - native_px, poi.native_py - native_py)
                 if distance <= best and (nearest is None or distance < best) and not self._db.is_done(poi.id):
@@ -756,10 +893,7 @@ class GpsNavigator:
             if nearest is not None:
                 native_px, native_py, label, poi_id = nearest.native_px, nearest.native_py, nearest.name, nearest.id
         wx, wz = proj.pixel_to_world(native_px, native_py)
-        return self._append(
-            GpsWaypoint(uuid4().hex, area_id, wx, wz, native_px, native_py, label, poi_id),
-            fork_if_completed=fork_if_completed,
-        )
+        return GpsWaypoint(uuid4().hex, area_id, wx, wz, native_px, native_py, label, poi_id)
 
     def add_waypoint_world(
         self,
@@ -770,11 +904,12 @@ class GpsNavigator:
         label: str = "",
         poi_id: str | None = None,
         fork_if_completed: bool = False,
+        new_segment: bool = False,
     ) -> GpsWaypoint:
         px, py = self._db.areas[area_id].projection.world_to_pixel(world_x, world_z)
         return self._append(
             GpsWaypoint(uuid4().hex, area_id, world_x, world_z, px, py, label, poi_id),
-            fork_if_completed=fork_if_completed,
+            fork_if_completed=fork_if_completed, new_segment=new_segment,
         )
 
     def pop_last_waypoint(self) -> GpsWaypoint | None:
@@ -819,6 +954,8 @@ class GpsNavigator:
             else:
                 self._reset_approach()
                 self._reset_lane()
+            if self._drawing is not None:
+                self._drawing.first_uid = None
             return True
 
     def start_new_route(self, name: str = "") -> GpsSnapshot:
@@ -827,9 +964,7 @@ class GpsNavigator:
             state = self._state
             kept = state.saved_routes
             if state.waypoints and state.active_area_id is not None:
-                archived = GpsSavedRoute(
-                    state.route_id, state.route_name, state.active_area_id, state.active_idx, state.waypoints
-                )
+                archived = state.as_saved()
                 kept = tuple(sr for sr in kept if sr.route_id != state.route_id) + (archived,)
             elif not name.strip():
                 return state
@@ -846,9 +981,7 @@ class GpsNavigator:
 
             pool: list[GpsSavedRoute] = list(state.saved_routes)
             if state.waypoints and state.active_area_id is not None:
-                pool.append(
-                    GpsSavedRoute(state.route_id, state.route_name, state.active_area_id, state.active_idx, state.waypoints)
-                )
+                pool.append(state.as_saved())
             pool.sort(key=lambda r: _route_sort_key(r.route_id))
 
             chosen: GpsSavedRoute | None = None
@@ -874,6 +1007,8 @@ class GpsNavigator:
                 next_idx,
                 route_id=chosen.route_id,
                 route_name=chosen.name,
+                route_reversed=chosen.route_reversed,
+                preset_origin=chosen.preset_origin,
                 saved_routes=others,
             )
             return True
@@ -894,18 +1029,29 @@ class GpsNavigator:
                 nxt.active_idx,
                 route_id=nxt.route_id,
                 route_name=nxt.name,
+                route_reversed=nxt.route_reversed,
+                preset_origin=nxt.preset_origin,
                 saved_routes=rem,
             )
 
     def rename_current_route(self, new_name: str) -> bool:
-        clean = new_name.strip()
+        if is_enabled("route_editing"):
+            from .modules.route_editing import checked_name
+            try:
+                clean = checked_name(new_name)
+            except ValueError:
+                return False
+        else:
+            clean = new_name.strip()
         if not clean:
             return False
         with self._lock:
             state = self._state
             if clean == state.route_name:
                 return True
-            self._publish(state.waypoints, state.active_idx, route_name=clean)
+            # Renaming must not bypass the workshop restriction on preset uploads.
+            preset = state.preset_origin or (is_enabled("route_editing") and state.route_name.startswith("预设·"))
+            self._publish(state.waypoints, state.active_idx, route_name=clean, preset_origin=preset)
             return True
 
     def set_active_index(self, idx: int) -> bool:
@@ -951,27 +1097,26 @@ class GpsNavigator:
             )
             points = existing.waypoints if existing else ()
             # Legacy whole-route callers can explicitly request a different sampling budget.
-            if existing is None or (stroke_index is None and max_points != 60):
+            if existing is None or existing.route_reversed or (stroke_index is None and max_points != 60):
                 vertices = _preset_vertices(route_dict, max_points)
                 ids = {tuple(xy): pid for st in route_dict["strokes"]
                        for xy, pid in zip(st["points_native"], st.get("poi_ids", ()))}
-                fixed = safe_native_points(self._db.areas[area_id], [(x, y) for x, y, _ in vertices])
-                resolved = [(x, y, label, ids.get((ox, oy))) for (ox, oy, label), (x, y) in zip(vertices, fixed)]
-                if resolved != [(p.npx, p.npy, p.label, p.poi_id) for p in points]:
-                    points = tuple(GpsWaypoint(uuid4().hex, area_id, *proj.pixel_to_world(x, y), x, y, label, pid)
-                                   for x, y, label, pid in resolved)
+                fixed = safe_native_points(self._db.areas[area_id], [v[:2] for v in vertices])
+                resolved = [(x, y, label, ids.get((ox, oy)), sid)
+                            for (ox, oy, label, sid), (x, y) in zip(vertices, fixed)]
+                if resolved != [(p.npx, p.npy, p.label, p.poi_id, p.segment_id) for p in points]:
+                    points = tuple(GpsWaypoint(uuid4().hex, area_id, *proj.pixel_to_world(x, y), x, y, label, pid, sid)
+                                   for x, y, label, pid, sid in resolved)
             if existing is state:
-                if points is not state.waypoints:
-                    return self._publish(points, 0)
+                if points is not state.waypoints or state.route_reversed:
+                    return self._publish(points, 0, route_reversed=False)
                 self.restart_route()
                 return self._state
             if not points and not state.waypoints:
                 return state
             kept = state.saved_routes
             if state.waypoints and state.active_area_id is not None:
-                archived = GpsSavedRoute(
-                    state.route_id, state.route_name, state.active_area_id, state.active_idx, state.waypoints
-                )
+                archived = state.as_saved()
                 kept = tuple(sr for sr in kept if sr.route_id != state.route_id) + (archived,)
             if existing:
                 return self._publish(points, 0, route_id=existing.route_id, route_name=name,
@@ -982,7 +1127,7 @@ class GpsNavigator:
 
     def update_player_position(
         self, area_id: int, player_wx: float, player_wz: float, *,
-        done_poi_ids: set[str] | None = None, arrive_radius_m: float = 10.5,
+        done_poi_ids: set[str] | None = None, arrive_radius_m: float | None = None,
     ) -> dict | None:
         with self._lock:
             state = self._state
@@ -995,15 +1140,27 @@ class GpsNavigator:
                 self._reset_approach()
                 self._lane_inside = self._lane_crossing = None
                 return None
+            mode = follow.follow_mode(self._db)
+            if arrive_radius_m is None:
+                arrive_radius_m = 32. if mode == "relaxed" else 10.5
             if not math.isfinite(arrive_radius_m) or arrive_radius_m < 0:
                 raise ValueError("Arrival radius must be finite and non-negative")
+            if self._drawing is not None and is_enabled("route_editing") and self._drawing.pause_arrival(state):
+                return None
+            idx = state.active_idx
+            if mode == "free":
+                idx = follow.free_checkpoint(state, player_wx, player_wz, arrive_radius_m)
+                self._reset_approach()
+                self._reset_lane()
+                if idx is None:
+                    return None
+                wp = state.waypoints[idx]
             dx, dz = player_wx - wp.world_x, player_wz - wp.world_z
             distance = math.hypot(dx, dz)
             reached = distance <= arrive_radius_m or (
                 distance <= 48.0 and wp.poi_id is not None and done_poi_ids is not None and wp.poi_id in done_poi_ids
             )
-            idx = state.active_idx
-            if (not reached and self._last_player is not None and idx + 1 < len(state.waypoints)
+            if (not reached and self._last_player is not None and state.connected(idx)
                     and self._min_seen_dist_m <= 18.0 and distance > self._min_seen_dist_m + 3.5):
                 nxt = state.waypoints[idx + 1]
                 sx, sz = nxt.world_x - wp.world_x, nxt.world_z - wp.world_z
@@ -1018,28 +1175,36 @@ class GpsNavigator:
                     and distance > previous_distance and next_distance < previous_next_distance
                 )
             if not reached:
+                if state.waiting_for_transfer(player_wx, player_wz):
+                    self._reset_approach()
+                    self._reset_lane()
+                    return None
                 self._observe_lane(state, (player_wx, player_wz))
                 self._min_seen_dist_m = min(distance, self._min_seen_dist_m)
                 self._last_player = player_wx, player_wz
                 return None
             new = self._publish(state.waypoints, idx + 1)
-            if new.target is not None:
+            if new.target is not None and not new.at_transfer:
                 self._observe_lane(new, (player_wx, player_wz))
                 # Closely spaced checkpoints can share an approach sample. Emit just one event per fix.
                 self._min_seen_dist_m = math.hypot(player_wx - new.target.world_x, player_wz - new.target.world_z)
                 self._last_player = player_wx, player_wz
+            event_point = asdict(wp)
+            if not is_enabled("route_segments"):
+                event_point.pop("segment_id")
             return {
                 "event": "route_completed" if new.completed else "waypoint_reached",
                 "reached_index": idx,
                 "next_index": None if new.completed else idx + 1,
                 "total_waypoints": len(new.waypoints),
-                "next_label": (new.target.label or f"检查点 {idx + 2}") if new.target is not None else "",
+                "next_label": (f"传送至下段起点 #{idx + 2}" if new.at_transfer else
+                               (new.target.label or f"检查点 {idx + 2}") if new.target is not None else ""),
                 "next_dist_m": (
                     math.hypot(player_wx - new.target.world_x, player_wz - new.target.world_z)
-                    if new.target is not None
+                    if new.target is not None and not new.at_transfer
                     else None
                 ),
-                "waypoint": asdict(wp),
+                "waypoint": event_point,
                 "gps_version": new.gps_version,
             }
 
@@ -1062,10 +1227,14 @@ class GpsNavigator:
                 self._reset_lane()
                 return None
             enabled = self._sync_lane_settings()
+            free = follow.follow_mode(self._db) == "free"
             ghost_enabled = hasattr(self._db, "minimap_lane_enabled") or hasattr(self._db, "minimap_lane_context")
             wp = state.target
-            if wp is None and not ghost_enabled:
+            if wp is None and not ghost_enabled and not free:
                 return None
+            transferring = state.waiting_for_transfer(player_wx, player_wz)
+            if transferring:
+                enabled = False
             lane = self._current_lane(state, (player_wx, player_wz), player_heading_deg) if enabled and wp is not None else None
             marker = self._lane_exit_marker
         proj = self._db.areas[area_id].projection
@@ -1088,6 +1257,8 @@ class GpsNavigator:
                     ghosts.append((i + 1, cx + dx, cy + dy))
         if enabled:
             for i, point in enumerate(state.waypoints[state.active_idx + 1:state.active_idx + 3], state.active_idx + 1):
+                if not state.connected(i - 1):
+                    break
                 dx, dy = (point.native_px - px) * scale, (point.native_py - py) * scale
                 if math.hypot(dx, dy) <= radius:
                     upcoming.append((i + 1, cx + dx, cy + dy))
@@ -1099,25 +1270,30 @@ class GpsNavigator:
                     exit_xy = (cx + dx, cy + dy)
                 elif math.dist((player_wx, player_wz), marker[1:]) <= 220.0:
                     exit_rim = (cx + dx * radius / gap_px, cy + dy * radius / gap_px)
-        if wp is None and not ghosts:
+        reference = (follow.reference_segments(state.waypoints, px, py, scale, cx, cy, radius - 3 * height_scale,
+                                               _clip_segment) if free else [])
+        if wp is None and not ghosts and not reference:
             return None
         tx, ty = ((wp.native_px - px) * scale, (wp.native_py - py) * scale) if wp is not None else (0.0, 0.0)
         length = math.hypot(tx, ty)
         ux, uy = (tx / length, ty / length) if length else (0.0, 0.0)
         segment = None
-        if state.active_idx + 1 < len(state.waypoints):
+        if not free and state.connected(state.active_idx) and not transferring:
             nxt = state.waypoints[state.active_idx + 1]
             clipped = _clip_segment(tx, ty, (nxt.native_px - px) * scale, (nxt.native_py - py) * scale, radius)
             if clipped is not None:
                 ax, ay, bx, by = clipped
                 segment = cx + ax, cy + ay, cx + bx, cy + by
         return {
+            **({"segment_id": wp.segment_id, "transferring": transferring}
+               if state.segmented and wp is not None else {}),
             "cx": cx, "cy": cy, "r_clip": radius, "tx_raw": tx, "ty_raw": ty,
             "tx_clip": cx + ux * min(length, radius), "ty_clip": cy + uy * min(length, radius),
             "in_disc": wp is not None and length <= radius, "dir_x": ux, "dir_y": uy,
             "dist_m": math.hypot(wp.world_x - player_wx, wp.world_z - player_wz) if wp is not None else 0.0,
             "active_index": state.active_idx + 1 if wp is not None else None, "total_count": len(state.waypoints),
             "label": wp.label if wp is not None else "", "next_segment": segment, "has_target": wp is not None,
+            **({"free_segments": reference} if free else {}),
             "lane_half_width_px": _LANE_HALF_M * proj.scale * scale,
             "lane_dashes": lane.dashes(px, py, scale, cx, cy, radius, height_scale) if lane else [],
             "minimap_ghost": ghosts, "minimap_upcoming": upcoming,

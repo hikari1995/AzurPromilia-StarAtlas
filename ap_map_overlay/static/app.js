@@ -26,11 +26,17 @@
     stats: null,
     vision: null,
     gps: null,
+    featureModules: {},
     knownGpsVersion: -1,
     gpsDrawMode: false,
+    dragWaypoint: null,
     drawCursor: null,
     showDetectRange: true,
     detectRadiusM: 0,
+    appVersion: "",
+    releaseNotes: "",
+    updateAvailable: null,
+    autoOpenedUpdateUrl: false,
     laneHalfWidthM: 0,
     previewRoute: null,
     hoverStroke: null,
@@ -53,6 +59,18 @@
   const habitatHits = new Map();
   const mapChrome = document.querySelectorAll(".top-bar, .map-notice");
   const kibo = { byArea: {}, element: "", cardArea: null, changes: Promise.resolve() };
+  const collect = { byArea: {}, cat: "", cardArea: null, changes: Promise.resolve(), zoneKey: "", zones: [] };
+  const collectZoneHits = [];
+  const COLLECT_ZONE_COLORS = {
+    "花卉": [244, 198, 92],
+    "野果": [244, 126, 138],
+    "作物": [122, 214, 136],
+    "药草": [88, 218, 192],
+    "矿石": [104, 196, 255],
+    "石材": [182, 200, 214],
+    "木材": [218, 168, 114],
+    "灌木": [132, 196, 118],
+  };
   const iconImages = {};
   const importedStrokes = new WeakMap();
   const byId = (id) => document.getElementById(id);
@@ -272,12 +290,14 @@
     ctx.restore();
   }
 
-  function initDetectRange() {
+  function initDetectRange(boot) {
     const key = "atlasMinimapDetectRange";
     const toggles = document.querySelectorAll(".detect-toggle");
+    let radiusCtrl = null;
     try { state.showDetectRange = localStorage.getItem(key) !== "off"; } catch { /* Use the session default. */ }
     const sync = () => {
       for (const button of toggles) button.setAttribute("aria-pressed", String(state.showDetectRange));
+      if (radiusCtrl) radiusCtrl.syncVisibility();
       requestRender();
     };
     for (const button of toggles) {
@@ -287,6 +307,14 @@
         try { localStorage.setItem(key, state.showDetectRange ? "on" : "off"); } catch { /* Session still works. */ }
         sync();
       };
+    }
+    if (window.XingtuDetectRadiusModule) {
+      radiusCtrl = window.XingtuDetectRadiusModule.mount({
+        boot,
+        state,
+        toggles,
+        onChange: () => requestRender(),
+      });
     }
     sync();
   }
@@ -325,7 +353,7 @@
     ctx.restore();
   }
 
-  function drawDetectRange(area, points, cursor) {
+  function drawDetectRange(area, points, cursor, segments, splitPending) {
     if (!state.showDetectRange || (!points.length && !cursor)) return;
     const pxPerMeter = area.scale_px_per_m * state.camZoom;
     const radius = state.detectRadiusM * pxPerMeter;
@@ -339,9 +367,30 @@
     layer.save();
     layer.lineCap = layer.lineJoin = "round";
     layer.fillStyle = layer.strokeStyle = "#33e8c4";
-    const path = sweepPath(points);
+    // Composite all runs together. No forecast, coverage or dashed lane may
+    // cross a teleport, even when either adjacent run has only one station.
+    let path = null;
+    const dots = [];
+    if (segments?.length > 1) {
+      for (const { start_index, count } of segments) {
+        const run = sweepPath(points.slice(start_index, start_index + count));
+        if (run) {
+          if (!path) path = new Path2D();
+          path.addPath(run);
+        } else {
+          dots.push(points[start_index]);
+        }
+      }
+    } else {
+      path = sweepPath(points);
+      if (!path && points.length) dots.push(points[0]);
+    }
+    const paintRoute = r => {
+      if (path) paintSweep(layer, path, points[0], r);
+      for (const point of dots) paintSweep(layer, null, point, r);
+    };
     if (cursor) {
-      const forecast = points.length ? sweepPath([points[points.length - 1], cursor]) : null;
+      const forecast = points.length && !splitPending ? sweepPath([points[points.length - 1], cursor]) : null;
       layer.globalAlpha = (forecast ? .28 : .08) / .48;
       paintSweep(layer, forecast, cursor, radius);
       if (forecast) {
@@ -354,11 +403,11 @@
       // The opaque route replaces the forecast wherever they overlap.
       layer.globalCompositeOperation = "source-over";
       layer.globalAlpha = 1;
-      paintSweep(layer, path, points[0], radius);
+      paintRoute(radius);
       // Punch the whole interior once. Only the outside edge of the union survives at full opacity.
       layer.globalCompositeOperation = "destination-out";
       layer.globalAlpha = 1 - .15 / .48;
-      paintSweep(layer, path, points[0], radius - Math.min(1.5, radius / 3));
+      paintRoute(radius - Math.min(1.5, radius / 3));
     }
     layer.restore();
     compositeDetectLayer(.48);
@@ -550,7 +599,7 @@
         const ratio = 2 * r / Math.max(img.naturalWidth, img.naturalHeight);
         const iw = align(img.naturalWidth * ratio), ih = align(img.naturalHeight * ratio);
         ctx.save();
-        ctx.imageSmoothingEnabled = false;
+        ctx.imageSmoothingEnabled = !poi.pixel_file;
         ctx.drawImage(img, align(x - iw / 2), align(y + r - ih), iw, ih);
         ctx.restore();
       }
@@ -564,11 +613,223 @@
     ctx.restore();
   }
 
+  function convexHull2D(pts) {
+    if (pts.length <= 2) return pts.slice();
+    const sorted = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    const lower = [];
+    for (const p of sorted) {
+      while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+      lower.push(p);
+    }
+    const upper = [];
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      const p = sorted[i];
+      while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+      upper.push(p);
+    }
+    upper.pop();
+    lower.pop();
+    return lower.concat(upper);
+  }
+
+  function getCollectZones() {
+    const key = `${state.currentAreaId}:${state.knownVersion}:${state.pois.length}`;
+    if (collect.zoneKey === key) return collect.zones;
+    const byName = new Map();
+    for (const p of state.pois) {
+      if (!p.collect_file) continue;
+      let list = byName.get(p.name);
+      if (!list) {
+        list = [];
+        byName.set(p.name, list);
+      }
+      list.push(p);
+    }
+    const zones = [];
+    const maxSq = 60 * 60;
+    for (const [name, items] of byName.entries()) {
+      const n = items.length;
+      const visited = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        if (visited[i]) continue;
+        visited[i] = 1;
+        const stack = [i];
+        const comp = [];
+        while (stack.length) {
+          const u = stack.pop();
+          const pu = items[u];
+          comp.push(pu);
+          for (let v = 0; v < n; v++) {
+            if (!visited[v]) {
+              const dx = pu.wx - items[v].wx;
+              const dz = pu.wz - items[v].wz;
+              if (dx * dx + dz * dz <= maxSq) {
+                visited[v] = 1;
+                stack.push(v);
+              }
+            }
+          }
+        }
+        let sumX = 0, sumY = 0, doneCount = 0;
+        for (const p of comp) {
+          sumX += p.npx;
+          sumY += p.npy;
+          if (p.status === "done") doneCount++;
+        }
+        const cx = sumX / comp.length;
+        const cy = sumY / comp.length;
+        let maxR = 0;
+        for (const p of comp) {
+          const d = Math.hypot(p.npx - cx, p.npy - cy);
+          if (d > maxR) maxR = d;
+        }
+        const hull = comp.length >= 3 ? convexHull2D(comp.map((p) => [p.npx, p.npy])) : [];
+        zones.push({
+          name,
+          cat: comp[0].collect_cat || "其他",
+          icon: comp[0].icon,
+          icon_url: comp[0].icon_url,
+          count: comp.length,
+          doneCount,
+          cx,
+          cy,
+          maxR,
+          hull,
+          members: comp,
+        });
+      }
+    }
+    collect.zoneKey = key;
+    collect.zones = zones;
+    return zones;
+  }
+
+  function traceSmoothZonePath(screenPts, cx, cy, padPx) {
+    const expanded = screenPts.map(([px, py]) => {
+      const dx = px - cx;
+      const dy = py - cy;
+      const len = Math.hypot(dx, dy) || 1;
+      return [px + (dx / len) * padPx, py + (dy / len) * padPx];
+    });
+    const m = expanded.length;
+    ctx.beginPath();
+    if (m < 3) return false;
+    const mid = (a, b) => [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+    const start = mid(expanded[m - 1], expanded[0]);
+    ctx.moveTo(start[0], start[1]);
+    for (let i = 0; i < m; i++) {
+      const curr = expanded[i];
+      const next = expanded[(i + 1) % m];
+      const mp = mid(curr, next);
+      ctx.quadraticCurveTo(curr[0], curr[1], mp[0], mp[1]);
+    }
+    ctx.closePath();
+    return true;
+  }
+
+  function drawCollectZones(w, h) {
+    collectZoneHits.length = 0;
+    const zones = getCollectZones();
+    if (!zones.length) return;
+    const zoom = state.camZoom;
+    const detailIndividuals = zoom >= 0.72;
+    const dim = state.previewRoute ? 0.45 : 1;
+    // Pass 1: organic ecological zone envelopes + subtle member anchors
+    for (const z of zones) {
+      if (z.count < 2) continue;
+      const [scx, scy] = nativeToScreen(z.cx, z.cy);
+      const sr = z.maxR * zoom;
+      if (scx + sr + 60 < 0 || scy + sr + 60 < 0 || scx - sr - 60 > w || scy - sr - 60 > h) continue;
+      const [cr, cg, cb] = COLLECT_ZONE_COLORS[z.cat] || [136, 196, 120];
+      const allDone = z.doneCount >= z.count;
+      ctx.save();
+      ctx.globalAlpha = (allDone ? 0.35 : 1) * dim;
+      if (z.hull.length >= 3) {
+        const sHull = z.hull.map(([nx, ny]) => nativeToScreen(nx, ny));
+        const padPx = Math.max(14, Math.min(26, 10 + zoom * 16));
+        traceSmoothZonePath(sHull, scx, scy, padPx);
+      } else {
+        const rDraw = Math.max(18, sr + 14);
+        ctx.beginPath();
+        ctx.arc(scx, scy, rDraw, 0, Math.PI * 2);
+      }
+      ctx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${detailIndividuals ? 0.13 : 0.22})`;
+      ctx.fill();
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${detailIndividuals ? 0.58 : 0.78})`;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (!detailIndividuals) {
+        for (const m of z.members) {
+          const [mx, my] = nativeToScreen(m.npx, m.npy);
+          ctx.beginPath();
+          ctx.arc(mx, my, 2.3, 0, Math.PI * 2);
+          ctx.fillStyle = m.status === "done"
+            ? "rgba(60, 200, 150, 0.55)"
+            : `rgba(${cr}, ${cg}, ${cb}, 0.85)`;
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+    // Pass 2: crisp center icon medallion + '名称 ×N' pill (hide center badge when zoomed into individual pins)
+    if (detailIndividuals) return;
+    for (const z of zones) {
+      if (z.count < 2) continue;
+      const [scx, scy] = nativeToScreen(z.cx, z.cy);
+      if (scx < -40 || scy < -40 || scx > w + 40 || scy > h + 40) continue;
+      const [cr, cg, cb] = COLLECT_ZONE_COLORS[z.cat] || [136, 196, 120];
+      const allDone = z.doneCount >= z.count;
+      const medR = z.count >= 8 ? 16 : 14;
+      ctx.save();
+      ctx.globalAlpha = (allDone ? 0.45 : 1) * dim;
+      ctx.beginPath();
+      ctx.arc(scx, scy, medR, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(10, 24, 28, 0.88)";
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, 0.92)`;
+      ctx.stroke();
+      const img = getIconImage(z.icon, z.icon_url);
+      if (img && img.complete && img.naturalWidth > 0) {
+        const dr = medR * 1.65;
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(img, scx - dr * 0.5, scy - dr * 0.5, dr, dr);
+      }
+      const remain = z.count - z.doneCount;
+      if (z.count >= 3 || zoom >= 0.48) {
+        const tag = z.doneCount > 0 ? `${z.name} ${remain}/${z.count}` : `${z.name} ×${z.count}`;
+        ctx.font = "600 11.5px 'HarmonyOS Sans SC', 'Microsoft YaHei UI', sans-serif";
+        drawHaloText(tag, scx, scy + medR + 11, "#f3faf6");
+      } else {
+        const bx = scx + medR * 0.72, by = scy - medR * 0.72;
+        ctx.beginPath();
+        ctx.arc(bx, by, 7.5, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(10, 24, 28, 0.92)";
+        ctx.fill();
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, 0.92)`;
+        ctx.stroke();
+        ctx.font = "700 9.5px 'HarmonyOS Sans SC', 'Microsoft YaHei UI', sans-serif";
+        ctx.fillStyle = "#f3faf6";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(z.count), bx, by + 0.5);
+      }
+      ctx.restore();
+      collectZoneHits.push({ zone: z, x: scx, y: scy, r: medR + 8 });
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Canvas Rendering (Authentic Azur Promilia Native Medallions & Halo Text)
   // ---------------------------------------------------------------------------
   function renderCanvas() {
     habitatHits.clear();
+    collectZoneHits.length = 0;
     const w = window.innerWidth;
     const h = window.innerHeight;
     ctx.clearRect(0, 0, w, h);
@@ -643,15 +904,30 @@
     ctx.restore();
 
     const preview = workshop.preview?.area_id === area.area_id ? workshop.preview : null;
+    const sweep = !preview && state.featureModules?.sweep_footprint && state.filters.sweep_footprint_enabled
+      && footprint?.area === area.area_id && footprint.revision === state.profileRevision ? footprint : null;
+    if (sweep) {
+      ctx.save();
+      ctx.globalAlpha = .21;
+      ctx.drawImage(sweep.mask, x0, y0, drawW, drawH);
+      ctx.restore();
+    }
     const waypoints = state.gps?.area_id === area.area_id && Array.isArray(state.gps.waypoints) ? state.gps.waypoints : [];
     const routePoints = preview ? preview.stops.map(p => nativeToScreen(p.x, p.y)) :
       waypoints.map(p => nativeToScreen(p.npx, p.npy));
+    const drag = state.dragWaypoint;
+    if (!preview && drag && drag.version === state.knownGpsVersion && waypoints[drag.index]) {
+      routePoints[drag.index] = drag.screen;
+    }
     if (preview) {
       ctx.fillStyle = "rgba(5, 23, 27, .33)";
       ctx.fillRect(0, 0, w, h);
     }
     const showCursor = !preview && state.gpsDrawMode && !(state.dragging && state.dragMoved);
-    drawDetectRange(area, routePoints, showCursor ? state.drawCursor : null);
+    const splitEnabled = !preview && waypoints.length && state.featureModules.route_segments;
+    const segments = splitEnabled && state.gps.segments;
+    drawDetectRange(area, routePoints, showCursor ? state.drawCursor : null, segments,
+      splitEnabled && state.gps.segment_break_pending);
 
     // 2. Subregion outlines
     const subregionLabels = [];
@@ -829,8 +1105,24 @@
       return pa - pb;
     });
 
+    const collectZoneMode = state.filters.collect_display_mode === "zones";
+    const collectZoneDetail = state.camZoom >= 0.72;
+    let zoneMultiIds = null;
+    if (collectZoneMode && state.loadedAreaId === state.currentAreaId) {
+      drawCollectZones(w, h);
+      if (!collectZoneDetail) {
+        zoneMultiIds = new Set();
+        for (const z of getCollectZones()) {
+          if (z.count >= 2) {
+            for (const m of z.members) zoneMultiIds.add(m.id);
+          }
+        }
+      }
+    }
+
     const habitatItems = [];
     for (const poi of ordered) {
+      if (zoneMultiIds && zoneMultiIds.has(poi.id)) continue;
       const [sx, sy] = nativeToScreen(poi.npx, poi.npy);
       if (sx < -pad || sy < -pad || sx > w + pad || sy > h + pad) continue;
 
@@ -838,11 +1130,12 @@
       const isVerifiedUndone = poi.status === "verified_undone";
       const isBoss = poi.group_id === "boss";
       const isChest = poi.group_id === "chest" && poi.icon === "game/mapnode_box.png";
+      const isCollect = Boolean(poi.collect_file);
       const isHovered = (state.hoveredPoi && state.hoveredPoi.id === poi.id) ||
                         (state.selectedPoi && state.selectedPoi.id === poi.id);
       const grp = state.groupMeta[poi.group_id] || { color: "#5EC2F2" };
       const r = (isHovered ? Math.max(13, baseRadius + 2.8) : baseRadius) * (isBoss ? 1.26 : 1.0);
-      if (poi.display_species && (poi.species_filtered || state.camZoom >= .36 || hasSearch || isHovered)) {
+      if (poi.display_species && !isCollect && (poi.species_filtered || state.camZoom >= .36 || hasSearch || isHovered)) {
         habitatItems.push({poi, sx, sy, r: Math.round(Math.max(14, baseRadius * 1.35)), hovered: isHovered});
         continue;
       }
@@ -878,6 +1171,21 @@
         if (fImg && fImg.complete && fImg.naturalWidth > 0) {
           const fr = r * 1.18;
           ctx.drawImage(fImg, sx - fr, sy - fr, fr * 2, fr * 2);
+        }
+      } else if (isCollect) {
+        const cr = Math.max(10.5, isHovered ? Math.max(15, r * 1.32) : r * 1.18);
+        ctx.beginPath();
+        ctx.arc(sx, sy, cr, 0, Math.PI * 2);
+        ctx.fillStyle = isHovered ? "rgba(24, 62, 56, 0.88)" : "rgba(11, 24, 28, 0.72)";
+        ctx.fill();
+        ctx.lineWidth = isHovered ? 1.8 : 1.05;
+        ctx.strokeStyle = isDone ? "#3CC896" : isHovered ? "#86f1ca" : "rgba(136, 196, 120, 0.72)";
+        ctx.stroke();
+        const colImg = getIconImage(poi.icon, poi.icon_url);
+        if (colImg && colImg.complete && colImg.naturalWidth > 0) {
+          const dr = cr * 1.72;
+          ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(colImg, sx - dr * 0.5, sy - dr * 0.5, dr, dr);
         }
       } else if (isChest && drawInnerIcons) {
         const boxImg = getIconImage(poi.icon);
@@ -924,7 +1232,7 @@
           hasSearch ||
           isBoss ||
           isVerifiedUndone ||
-          (zoomDetailLabels && (poi.group_id === "kibo_puzzle" || poi.group_id === "challenge"))
+          (zoomDetailLabels && (poi.group_id === "kibo_puzzle" || poi.group_id === "challenge" || isCollect))
         )
       );
 
@@ -951,6 +1259,20 @@
     }
 
     drawHabitats(habitatItems, occupiedBoxes, w, h);
+    if (sweep) {
+      ctx.save();
+      ctx.lineJoin = "round";
+      for (const mark of sweep.marks) {
+        const [x, y] = nativeToScreen(mark.npx, mark.npy);
+        ctx.beginPath();
+        ctx.moveTo(x, y-10); ctx.lineTo(x+9, y); ctx.lineTo(x, y+10); ctx.lineTo(x-9, y);
+        ctx.closePath();
+        ctx.strokeStyle = "#372638"; ctx.lineWidth = 5; ctx.stroke();
+        ctx.fillStyle = "#FFBF42"; ctx.fill();
+        ctx.strokeStyle = "#FFF0AB"; ctx.lineWidth = 1.8; ctx.stroke();
+      }
+      ctx.restore();
+    }
     if (subregionLabels.length > 0) {
       for (const lb of subregionLabels) {
         drawHaloText(lb.name, lb.cx, lb.cy, "#EDF3F8");
@@ -967,6 +1289,7 @@
       const wps = waypoints;
       const actIdx = state.gps.completed ? wps.length : Math.min(state.gps.active_idx || 0, wps.length - 1);
       const scrPts = routePoints;
+      const runColor = i => segments?.length > 1 ? segments[wps[i].segment_id].color : null;
 
       const drawGpsSegment = (p0, p1, color, opacity, withArrows) => {
         ctx.save();
@@ -990,7 +1313,7 @@
             const ux = (p1[0] - p0[0]) / seg;
             const uy = (p1[1] - p0[1]) / seg;
             const ang = Math.atan2(uy, ux);
-            ctx.fillStyle = "#6CF7D2";
+            ctx.fillStyle = segments?.length > 1 ? color : "#6CF7D2";
             ctx.strokeStyle = "rgba(7, 13, 19, 0.85)";
             ctx.lineWidth = 1.1;
             for (let d = Math.min(seg * 0.5, 42); d < seg - 18; d += 70) {
@@ -1018,17 +1341,20 @@
         state.vision &&
         state.vision.player_known &&
         state.vision.active_area_id === area.area_id &&
-        actIdx < scrPts.length
+        actIdx < scrPts.length &&
+        !(splitEnabled && state.gps.at_transfer &&
+          Math.hypot(wps[actIdx].wx - state.vision.player_wx, wps[actIdx].wz - state.vision.player_wz) > 50)
       ) {
         const pScr = nativeToScreen(state.vision.player_npx, state.vision.player_npy);
-        drawGpsSegment(pScr, scrPts[actIdx], "#4AF2C2", 0.96, true);
+        drawGpsSegment(pScr, scrPts[actIdx], runColor(actIdx) || "#4AF2C2", 0.96, true);
       }
 
       for (let i = 0; i < scrPts.length - 1; i++) {
+        if (splitEnabled && wps[i].segment_id !== wps[i + 1].segment_id) continue;
         if (i < actIdx) {
-          drawGpsSegment(scrPts[i], scrPts[i + 1], "#5EC2F2", state.gps.completed ? 0.56 : 0.36, false);
+          drawGpsSegment(scrPts[i], scrPts[i + 1], runColor(i) || "#5EC2F2", state.gps.completed ? 0.56 : 0.36, false);
         } else {
-          drawGpsSegment(scrPts[i], scrPts[i + 1], i === actIdx ? "#4AF2C2" : "#5EC2F2", i === actIdx ? 0.96 : 0.78, true);
+          drawGpsSegment(scrPts[i], scrPts[i + 1], runColor(i) || (i === actIdx ? "#4AF2C2" : "#5EC2F2"), i === actIdx ? 0.96 : 0.78, true);
         }
       }
 
@@ -1051,7 +1377,7 @@
         ctx.fillStyle = isActWp ? "rgba(11, 26, 32, 0.96)" : "rgba(13, 22, 30, 0.92)";
         ctx.fill();
         ctx.lineWidth = isActWp ? 2.2 : 1.7;
-        ctx.strokeStyle = isDoneWp ? "#3CC896" : isActWp ? "#52F5C6" : "#5EC2F2";
+        ctx.strokeStyle = runColor(i) || (isDoneWp ? "#3CC896" : isActWp ? "#52F5C6" : "#5EC2F2");
         ctx.stroke();
 
         ctx.fillStyle = "#F4FFFC";
@@ -1122,6 +1448,34 @@
     return -1;
   }
 
+  function hitTestGpsLine(sx, sy) {
+    if (state.previewRoute || state.gps?.area_id !== state.currentAreaId) return -1;
+    const points = state.gps.waypoints.map(p => nativeToScreen(p.npx, p.npy));
+    let best = -1, distance = 10;
+    for (let i = 0; i + 1 < points.length; i++) {
+      if (state.featureModules.route_segments &&
+          state.gps.waypoints[i].segment_id !== state.gps.waypoints[i + 1].segment_id) continue;
+      const [ax, ay] = points[i], [bx, by] = points[i + 1];
+      const dx = bx - ax, dy = by - ay;
+      const length2 = dx * dx + dy * dy;
+      if (!length2) continue;
+      const t = ((sx - ax) * dx + (sy - ay) * dy) / length2;
+      if (t <= 0 || t >= 1) continue;
+      const gap = Math.hypot(sx - ax - t * dx, sy - ay - t * dy);
+      if (gap < distance) { best = i; distance = gap; }
+    }
+    return best;
+  }
+
+  function cancelPointDrag() {
+    if (state.dragWaypoint) {
+      state.dragWaypoint = null;
+      state.dragging = false;
+      canvas.style.cursor = state.gpsDrawMode ? "crosshair" : "grab";
+      requestRender();
+    }
+  }
+
   function hitTestPoi(sx, sy) {
     if (workshop.preview) return null;
     if (state.loadedAreaId !== state.currentAreaId) return null;
@@ -1153,6 +1507,14 @@
     state.dragStartY = e.clientY;
     state.dragStartLeft = state.camLeft;
     state.dragStartTop = state.camTop;
+    if (state.featureModules.route_editing && state.gpsDrawMode && !workshop.preview && !e.altKey) {
+      const index = hitTestGpsWaypoint(e.clientX, e.clientY);
+      if (index >= 0) {
+        const p = state.gps.waypoints[index];
+        state.dragWaypoint = { index, version: state.knownGpsVersion, screen: nativeToScreen(p.npx, p.npy) };
+        canvas.style.cursor = "grabbing";
+      }
+    }
   });
 
   function clearDrawCursor() {
@@ -1162,6 +1524,7 @@
   }
   canvas.addEventListener("mouseleave", clearDrawCursor);
   window.addEventListener("blur", clearDrawCursor);
+  window.addEventListener("blur", cancelPointDrag);
 
   window.addEventListener("mousemove", (e) => {
     if (state.gpsDrawMode && e.target === canvas) {
@@ -1172,6 +1535,11 @@
       const dx = e.clientX - state.dragStartX;
       const dy = e.clientY - state.dragStartY;
       if (Math.hypot(dx, dy) > 3) state.dragMoved = true;
+      if (state.dragWaypoint) {
+        if (state.dragMoved) state.dragWaypoint.screen = [e.clientX, e.clientY];
+        requestRender();
+        return;
+      }
       state.camLeft = state.dragStartLeft - dx / state.camZoom;
       state.camTop = state.dragStartTop - dy / state.camZoom;
       requestRender();
@@ -1190,15 +1558,33 @@
   canvas.addEventListener("contextmenu", async (e) => {
     if (state.gpsDrawMode) {
       e.preventDefault();
+      if (state.featureModules.route_editing) {
+        if (state.dragWaypoint) { cancelPointDrag(); return; }
+        const index = hitTestGpsWaypoint(e.clientX, e.clientY);
+        if (index >= 0) return changeRoute("waypoint/delete", { index, gps_version: state.knownGpsVersion });
+      }
       await undoGpsWaypoint();
     }
   });
 
   window.addEventListener("mouseup", async (e) => {
-    if (!state.dragging) return;
+    if (!state.dragging || e.button !== 0) return;
     state.dragging = false;
+    const drag = state.dragWaypoint;
+    cancelPointDrag();
     if (state.dragMoved && state.drawCursor) requestRender();
     if (workshop.preview) return;
+    if (state.featureModules.route_editing && state.gpsDrawMode && e.target === canvas) {
+      const [npx, npy] = screenToNative(e.clientX, e.clientY);
+      if (drag && state.dragMoved) {
+        return changeRoute("waypoint/move", { index: drag.index, npx, npy, snap: e.shiftKey, gps_version: drag.version });
+      }
+      if (!state.dragMoved && e.altKey) {
+        const after_index = hitTestGpsLine(e.clientX, e.clientY);
+        if (after_index < 0) return showToast({ title: "未插入", detail: "按住 Alt 点击两站之间的连线" });
+        return changeRoute("waypoint/insert", { after_index, npx, npy, snap: e.shiftKey, gps_version: state.knownGpsVersion });
+      }
+    }
     if (!state.dragMoved && e.target === canvas) {
       const hitWpIdx = hitTestGpsWaypoint(e.clientX, e.clientY);
       if (hitWpIdx >= 0) {
@@ -1223,7 +1609,19 @@
           openPoiCard(hit);
         }
       } else {
-        closePoiCard();
+        const hitZone = collectZoneHits.find((item) => Math.hypot(item.x - e.clientX, item.y - e.clientY) <= item.r);
+        if (hitZone) {
+          closePoiCard();
+          const z = hitZone.zone;
+          const vw = window.innerWidth, vh = window.innerHeight;
+          const targetZoom = Math.max(0.85, Math.min(1.6, Math.min(vw, vh) / Math.max(180, z.maxR * 2.8)));
+          state.camZoom = targetZoom;
+          state.camLeft = z.cx - vw / (2 * targetZoom);
+          state.camTop = z.cy - vh / (2 * targetZoom);
+          requestRender();
+        } else {
+          closePoiCard();
+        }
       }
     }
   });
@@ -1251,7 +1649,7 @@
   function openPoiCard(poi) {
     state.selectedPoi = poi;
     byId("cardIcon").src = poi.icon_url || `/assets/icon/${poi.icon}`;
-    byId("cardIcon").classList.toggle("kibo-pixel", Boolean(poi.display_species));
+    byId("cardIcon").classList.toggle("kibo-pixel", Boolean(poi.pixel_file));
     byId("cardTitle").textContent = poi.display_species || poi.name;
     const statusText =
       poi.status === "done"
@@ -1330,6 +1728,108 @@
     await updateProfile("/api/filters", patch);
   }
 
+  const FOLLOW_HINTS = {
+    strict: "精准踩点 · 10.5 m",
+    relaxed: "宽松过站 · 32 m",
+    free: "自由浏览 · 常驻整条参考线",
+  };
+
+  function syncFollowSeg(val) {
+    const seg = document.getElementById("gpsFollowSeg");
+    if (seg) {
+      for (const btn of seg.querySelectorAll("[data-follow-mode]")) {
+        btn.classList.toggle("active", btn.dataset.followMode === val);
+      }
+    }
+    const hint = document.getElementById("gpsFollowHint");
+    if (hint) hint.textContent = FOLLOW_HINTS[val] || FOLLOW_HINTS.strict;
+  }
+
+  const moduleControls = [];
+  function initModuleControls(flags) {
+    for (const row of document.querySelectorAll("[data-module]")) {
+      if (!flags?.[row.dataset.module]) continue;
+      row.hidden = false;
+      for (const control of row.querySelectorAll("input, select")) {
+        moduleControls.push(control);
+        if (control.type === "range") {
+          control.oninput = () => {
+            const out = row.querySelector("output");
+            if (out) {
+              out.value = control.id === "star_compass_radius_scale"
+                ? Math.round(control.value * 100) + "%" : control.value + " px";
+            }
+          };
+        }
+        control.onchange = () => {
+          const value = control.type === "checkbox" ? control.checked
+            : control.hasAttribute("data-number") ? Number(control.value) : control.value;
+          if (control.id === "gps_follow_mode") syncFollowSeg(value);
+          pushFilterPatch({ [control.id]: value });
+        };
+      }
+    }
+    const seg = document.getElementById("gpsFollowSeg");
+    const sel = document.getElementById("gps_follow_mode");
+    if (seg && sel && flags?.free_follow_compass) {
+      for (const btn of seg.querySelectorAll("[data-follow-mode]")) {
+        btn.onclick = () => {
+          const mode = btn.dataset.followMode;
+          sel.value = mode;
+          syncFollowSeg(mode);
+          pushFilterPatch({ gps_follow_mode: mode });
+        };
+      }
+    }
+    const helperGroup = document.getElementById("drawerHelperGroup");
+    if (helperGroup && !flags?.sweep_footprint && !flags?.quiet_hud) {
+      helperGroup.hidden = true;
+    }
+    if (flags?.sweep_footprint) {
+      byId("clearFootprint").onclick = () => updateProfile("/api/footprint/clear");
+    }
+  }
+
+  let footprint = null;
+  let sweepRequest = null;
+  async function refreshFootprint(data) {
+    const area = data.area_id, revision = data.profile_revision;
+    if (!state.featureModules?.sweep_footprint || area !== state.currentAreaId) return;
+    byId("sweepStats").textContent = `本区 ${data.footprint_cells} 格 · ${data.footprint_kibo_count} 标`;
+    if (!data.filters.sweep_footprint_enabled || (!data.footprint_cells && !data.footprint_kibo_count)) {
+      footprint = sweepRequest = null;
+      return;
+    }
+    if (footprint?.area === area && footprint.revision === revision &&
+        footprint.version === data.footprint_version) return;
+    if (sweepRequest?.area === area && sweepRequest.revision === revision) return;
+    const request = sweepRequest = { area, revision };
+    try {
+      const response = await fetch(`/api/footprint?area_id=${area}&profile_revision=${revision}`, {cache: "no-store"});
+      if (!response.ok) return;
+      const detail = await response.json();
+      if (request !== sweepRequest || area !== state.currentAreaId || revision !== state.profileRevision) return;
+      // Bake into one opaque mask only when the trip changes. Apply alpha once at composition.
+      const meta = state.areaMap[area];
+      const mask = document.createElement("canvas");
+      mask.width = mask.height = 1024;
+      const layer = mask.getContext("2d");
+      layer.scale(mask.width / meta.width, mask.height / meta.height);
+      layer.fillStyle = "#36DFBA";
+      for (const { npx, npy, radius_m } of detail.cells) {
+        layer.beginPath();
+        layer.arc(npx, npy, radius_m * meta.scale_px_per_m, 0, 2*Math.PI);
+        layer.fill();
+      }
+      footprint = {area, revision, mask, version: detail.footprint_version, marks: detail.marks};
+      requestRender();
+    } catch {
+      // Retain the previous layer while disconnected and retry on the next live poll.
+    } finally {
+      if (sweepRequest === request) sweepRequest = null;
+    }
+  }
+
   function switchArea(newAreaId, manual) {
     if (newAreaId === state.currentAreaId) return;
     state.currentAreaId = newAreaId;
@@ -1346,7 +1846,24 @@
     renderGpsPanel();
   }
 
+  // Serialize switches so rapid finish/reopen cannot strand a tab in drawing mode.
+  let drawingSync = Promise.resolve();
+  let drawingTab;
+  function syncDrawing(enabled) {
+    drawingSync = drawingSync.then(async () => {
+      const response = await fetch("/api/gps/editing", {
+        method: "POST", keepalive: true, headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled, client_id: drawingTab }),
+      });
+      if (!response.ok || !(await response.json()).ok) throw new Error();
+    }).catch(() => showToast({ title: "画线状态未同步", detail: "请检查本地星图连接" }));
+  }
+
   function setGpsDrawMode(on) {
+    if (state.featureModules.route_editing && state.gpsDrawMode !== Boolean(on)) {
+      syncDrawing(Boolean(on));
+      cancelPointDrag();
+    }
     state.gpsDrawMode = Boolean(on);
     if (!on) clearDrawCursor();
     canvas.classList.toggle("gps-drawing", state.gpsDrawMode);
@@ -1371,12 +1888,17 @@
   }
 
   async function addGpsWaypoint(payload) {
+    if (state.featureModules.route_editing && state.gpsDrawMode) {
+      await drawingSync;
+      payload.fork_if_completed = false;
+    }
     const resp = await fetch("/api/gps/add", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     const data = await resp.json();
+    if (!resp.ok) return showToast({ title: "加站失败", detail: data.detail || "请检查地图区域" });
     if (data.ok && data.gps) {
       state.gps = data.gps;
       state.knownGpsVersion = data.gps.gps_version;
@@ -1407,14 +1929,28 @@
     }
   }
 
-  async function runGpsAction(action) {
-    const resp = await fetch("/api/gps/" + action, { method: "POST" });
-    if (!resp.ok) throw new Error("GPS 操作失败");
+  async function runGpsAction(action, payload) {
+    const options = { method: "POST" };
+    if (payload !== undefined) {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify(payload);
+    }
+    const resp = await fetch("/api/gps/" + action, options);
     const data = await resp.json();
-    if (data.gps) {
+    if (!resp.ok) throw new Error(typeof data.detail === "string" ? data.detail : "GPS 操作失败");
+    if (data.gps && data.gps.gps_version >= state.knownGpsVersion) {
       state.gps = data.gps;
       state.knownGpsVersion = data.gps.gps_version;
       renderGpsPanel();
+      requestRender();
+    }
+  }
+
+  async function changeRoute(action, payload) {
+    try {
+      await runGpsAction(action, payload);
+    } catch (error) {
+      showToast({ title: "路线操作未完成", detail: error.message });
       requestRender();
     }
   }
@@ -1620,6 +2156,12 @@
     const routes = (g && Array.isArray(g.routes)) ? g.routes : [];
     const hasAny = wps.length > 0;
     const hasSaved = routes.length > 0;
+    if (state.featureModules.route_segments) renderRouteSegments(g);
+    if (state.featureModules.route_reverse) {
+      byId("btnGpsReverse").disabled = wps.length < 2;
+      byId("btnGpsReverse").setAttribute("aria-pressed", String(Boolean(g?.route_reversed)));
+    }
+    if (state.featureModules.route_editing) byId("btnGpsRename").disabled = !hasAny;
     document.getElementById("btnGpsSkip").disabled = !g?.active;
 
     if (restartBtn) {
@@ -1714,6 +2256,33 @@
     });
   }
 
+  function renderRouteSegments(g) {
+    const split = byId("btnGpsBreak");
+    split.disabled = !g?.waypoints.length;
+    split.textContent = g?.segment_break_pending ? "取消分段" : "＋传送分段";
+    split.setAttribute("aria-pressed", String(Boolean(g?.segment_break_pending)));
+    const bar = byId("gpsRouteSegments");
+    if (bar.dataset.version === String(g?.gps_version)) return;
+    bar.dataset.version = String(g?.gps_version);
+    bar.replaceChildren();
+    bar.hidden = !(g?.segments?.length > 1);
+    if (bar.hidden) return;
+    for (const { segment_id, count, color, start_index } of g.segments) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "segment-pill";
+      button.style.setProperty("--stroke-color", color);
+      button.setAttribute("aria-pressed", String(g.waypoints[g.active_idx]?.segment_id === segment_id));
+      button.textContent = `第 ${segment_id + 1} 段 (${count}站)`;
+      button.title = `从 #${start_index + 1} 起跑`;
+      button.onclick = () => {
+        if (state.previewRoute) closePresetSegments();
+        return changeRoute("segment/select", { segment_id, gps_version: g.gps_version });
+      };
+      bar.appendChild(button);
+    }
+  }
+
   function buildAreaTabs() {
     const wrap = document.getElementById("areaTabs");
     wrap.innerHTML = "";
@@ -1736,11 +2305,16 @@
     const grid = byId("filterGrid");
     const activeSet = new Set(state.filters.active_groups);
     const counts = (state.stats && state.stats.group_counts) || {};
+    let hasKibo = false;
+    let hasCollect = false;
 
     for (const g of state.filterGroups) {
       if (g.id === "capturable_kibo") {
-        const browse = byId("kiboBrowse");
-        if (browse.parentElement !== grid) grid.append(browse, byId("kiboPanel"));
+        hasKibo = true;
+        continue;
+      }
+      if (g.id === "collect") {
+        hasCollect = true;
         continue;
       }
       let btn = byId("filter-" + g.id);
@@ -1763,7 +2337,16 @@
       const c = counts[g.id] || { done: 0, total: 0 };
       btn.querySelector(".chip-count").textContent = `${c.done}/${c.total}`;
     }
+    if (hasKibo) {
+      const browse = byId("kiboBrowse");
+      if (browse.parentElement !== grid) grid.append(browse, byId("kiboPanel"));
+    }
+    if (hasCollect) {
+      const browse = byId("collectBrowse");
+      if (browse.parentElement !== grid) grid.append(browse, byId("collectPanel"));
+    }
     renderKiboBrowser();
+    renderCollectBrowser();
   }
 
   function changeKiboSelection(name) {
@@ -1862,6 +2445,120 @@
     };
   }
 
+  function changeCollectSelection(name) {
+    const revision = state.profileRevision;
+    collect.changes = collect.changes.then(async () => {
+      if (revision !== state.profileRevision || revision == null) return;
+      const resp = await fetch("/api/filters", { cache: "no-store" });
+      if (!resp.ok) throw Error("filters");
+      const { filters } = await resp.json();
+      const selected = new Set(filters.selected_collect_items || []);
+      if (!name) selected.clear();
+      else if (selected.has(name)) selected.delete(name);
+      else selected.add(name);
+      const groups = new Set(filters.active_groups);
+      if (selected.size > 0) groups.add("collect");
+      else groups.delete("collect");
+      const patch = { selected_collect_items: [...selected], active_groups: [...groups] };
+      await updateProfile("/api/filters", patch, revision);
+    }).catch(() => showToast({ title: "采集物筛选未保存", detail: "请检查本地星图连接" }));
+  }
+
+  function renderCollectBrowser() {
+    const selected = new Set(state.filters.selected_collect_items || []);
+    const mode = state.filters.collect_display_mode === "zones" ? "zones" : "points";
+    const browse = byId("collectBrowse");
+    const countEl = byId("collectBrowseCount");
+    const hasSelected = selected.size > 0;
+    browse.classList.toggle("on", hasSelected);
+    if (countEl) {
+      countEl.textContent = hasSelected
+        ? (mode === "zones" ? `已选 ${selected.size} 种 · 片区` : `已选 ${selected.size} 种`)
+        : (mode === "zones" ? "未选 · 片区" : "未选");
+    }
+    const btnPoints = byId("collectModePoints");
+    const btnZones = byId("collectModeZones");
+    if (btnPoints) btnPoints.setAttribute("aria-pressed", String(mode === "points"));
+    if (btnZones) btnZones.setAttribute("aria-pressed", String(mode === "zones"));
+    if (byId("collectPanel").hidden) return;
+    const grid = byId("collectCards");
+    const cards = collect.byArea[state.currentAreaId] || [];
+    if (collect.cardArea !== state.currentAreaId) {
+      grid.replaceChildren();
+      for (const card of cards) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "kibo-card";
+        btn.setAttribute("aria-label", `${card.name}，${card.count} 处采集点`);
+        btn.title = `${card.name} · ${card.cat} · ${card.count} 处`;
+        const img = new Image();
+        img.alt = "";
+        img.loading = "lazy";
+        img.src = card.icon_url;
+        const label = document.createElement("span");
+        label.className = "kibo-card-name";
+        label.textContent = card.name;
+        const count = document.createElement("span");
+        count.className = "kibo-count";
+        count.textContent = card.count;
+        const caption = document.createElement("span");
+        caption.className = "kibo-card-caption";
+        caption.append(label, count);
+        btn.append(img, caption);
+        btn.onclick = () => changeCollectSelection(card.name);
+        grid.append(btn);
+      }
+      collect.cardArea = state.currentAreaId;
+      grid.scrollTop = 0;
+    }
+    const query = byId("collectSearch").value.trim();
+    let matches = 0;
+    cards.forEach((card, index) => {
+      const btn = grid.children[index];
+      btn.hidden = !card.name.includes(query) || Boolean(collect.cat && card.cat !== collect.cat);
+      btn.setAttribute("aria-pressed", String(selected.has(card.name)));
+      if (!btn.hidden) matches++;
+    });
+    for (const el of byId("collectCats").children) {
+      el.setAttribute("aria-pressed", String(el.value === collect.cat));
+    }
+    byId("collectEmpty").hidden = matches > 0;
+  }
+
+  function initCollectBrowser(catalog) {
+    collect.byArea = catalog;
+    const panel = byId("collectPanel");
+    byId("collectBrowse").onclick = () => {
+      panel.hidden = !panel.hidden;
+      byId("collectBrowse").setAttribute("aria-expanded", String(!panel.hidden));
+      renderCollectBrowser();
+    };
+    for (const cat of ["", "花卉", "野果", "作物", "药草", "矿石", "石材", "木材", "灌木"]) {
+      const btn = chip(byId("collectCats"), cat || "全部", !cat, () => {
+        collect.cat = cat;
+        renderCollectBrowser();
+      });
+      btn.value = cat;
+    }
+    byId("collectSearch").oninput = renderCollectBrowser;
+    byId("collectClear").onclick = () => {
+      byId("collectSearch").value = "";
+      collect.cat = "";
+      renderCollectBrowser();
+      changeCollectSelection(null);
+    };
+    for (const btnId of ["collectModePoints", "collectModeZones"]) {
+      const btn = byId(btnId);
+      if (btn) {
+        btn.onclick = () => {
+          const mode = btn.dataset.mode === "zones" ? "zones" : "points";
+          if (state.filters.collect_display_mode === mode) return;
+          pushFilterPatch({ collect_display_mode: mode });
+        };
+      }
+    }
+  }
+
   function renderAutoFeed() {
     const stats = state.stats;
     if (!stats) return;
@@ -1912,6 +2609,8 @@
 
       const v = data.vision;
       state.vision = v;
+      if (data.app_version) state.appVersion = data.app_version;
+      syncWebUpdateUi(data.update_available || null);
       document.getElementById("activeProfile").textContent = data.profile_name;
       if (state.profileRevision !== data.profile_revision) {
         if (workshop.draft && workshop.draft.revision !== data.profile_revision) closeUpload();
@@ -1959,8 +2658,22 @@
           else closePoiCard();
         }
 
-        for (const key of ["overlay_enabled", "overlay_bigmap_enabled", "overlay_minimap_gps_enabled"]) {
-          document.getElementById(key).checked = Boolean(state.filters[key]);
+        for (const key of [
+          "overlay_enabled",
+          "overlay_bigmap_enabled",
+          "overlay_minimap_gps_enabled",
+          "minimap_lane_enabled",
+          "star_compass_enabled",
+          "special_kibo_radar_enabled",
+        ]) {
+          const el = document.getElementById(key);
+          if (el) el.checked = Boolean(state.filters[key]);
+        }
+        const laneSlider = document.getElementById("minimap_lane_opacity");
+        if (laneSlider && state.filters.minimap_lane_opacity != null) {
+          laneSlider.value = state.filters.minimap_lane_opacity;
+          const out = document.getElementById("laneOpacityOut");
+          if (out) out.value = `${Math.round(Number(state.filters.minimap_lane_opacity) * 100)}%`;
         }
         document.getElementById("chkRoutes").checked = state.filters.show_routes;
         document.getElementById("chkHideDone").checked = state.filters.hide_done;
@@ -1968,11 +2681,18 @@
         const chkCW = document.getElementById("chkAutoChestWumi");
         if (chkCW) chkCW.checked = state.filters.auto_verify_chest_wumi !== false;
         document.getElementById("chkAutoAstra").checked = state.filters.auto_verify_astraxiom;
+        for (const control of moduleControls) {
+          if (control.type === "checkbox") control.checked = Boolean(state.filters[control.id]);
+          else control.value = state.filters[control.id];
+          if (control.type === "range") control.oninput();
+          if (control.id === "gps_follow_mode") syncFollowSeg(control.value);
+        }
 
         renderFilterChips();
         renderAutoFeed();
       }
 
+      refreshFootprint(data);
       const badge = document.getElementById("liveBadge");
       const modeTxt = document.getElementById("liveModeText");
       if (!state.filters.overlay_enabled) {
@@ -2011,6 +2731,72 @@
     }
   }
 
+  function syncWebUpdateUi(updateInfo) {
+    state.updateAvailable = updateInfo || null;
+    const banner = document.getElementById("webUpdateBanner");
+    const verBadge = document.getElementById("webVerBadge");
+    if (verBadge && state.appVersion) {
+      verBadge.textContent = state.appVersion;
+      verBadge.classList.toggle("has-update", Boolean(state.updateAvailable));
+    }
+    if (!banner) return;
+    if (state.updateAvailable && state.updateAvailable.version) {
+      const info = state.updateAvailable;
+      const firstLine = (info.changelog || "")
+        .split("\n")
+        .map((s) => s.replace(/^[•\-*\s]+/, "").trim())
+        .find(Boolean);
+      document.getElementById("webUpdateTitle").textContent = `★ 发现新版本 ${info.version}`;
+      document.getElementById("webUpdateHint").textContent = firstLine || "点击查看更新内容并获取最新版";
+      banner.hidden = false;
+      if (!state.autoOpenedUpdateUrl && new URLSearchParams(window.location.search).get("update") === "1") {
+        state.autoOpenedUpdateUrl = true;
+        openWebUpdateModal("update");
+      }
+    } else {
+      banner.hidden = true;
+    }
+  }
+
+  function openWebUpdateModal(preferMode = "auto") {
+    const backdrop = document.getElementById("webUpdateBackdrop");
+    const modal = document.getElementById("webUpdateModal");
+    if (!backdrop || !modal) return;
+    const info = state.updateAvailable;
+    const isUpdate = Boolean(info && info.version && preferMode !== "history");
+    modal.classList.toggle("is-update", isUpdate);
+    const heading = document.getElementById("webModalHeading");
+    const sub = document.getElementById("webModalSub");
+    const body = document.getElementById("webModalBody");
+    const dlBtn = document.getElementById("btnWebDownloadUpdate");
+    const dismissBtn = document.getElementById("btnDismissUpdateModal");
+    const checkBtn = document.getElementById("btnManualCheckUpdate");
+    const statusEl = document.getElementById("webCheckStatus");
+    if (statusEl) statusEl.textContent = "";
+
+    if (isUpdate) {
+      heading.textContent = `★ 发现新版本 ${info.version}`;
+      sub.textContent = `当前版本 ${state.appVersion || ""} · 建议升级以获取最新修复与功能`;
+      body.textContent = info.changelog || "新版本已发布，点击下方「前往下载新版」即可获取最新安装包。";
+      dlBtn.href = info.download_url || "#";
+      dlBtn.hidden = !info.download_url;
+      dismissBtn.textContent = "稍后再说";
+      checkBtn.hidden = true;
+    } else {
+      heading.textContent = `更新日志（当前 ${state.appVersion || ""}）`;
+      sub.textContent = "离线内置版本记录 · 也可点击下方手动检查新版本";
+      body.textContent = state.releaseNotes || `${state.appVersion || ""} 暂无更新说明。`;
+      dlBtn.hidden = true;
+      dismissBtn.textContent = "知道了";
+      checkBtn.hidden = false;
+    }
+    backdrop.hidden = false;
+  }
+
+  function closeWebUpdateModal() {
+    const backdrop = document.getElementById("webUpdateBackdrop");
+    if (backdrop) backdrop.hidden = true;
+  }
   function syncModeButtons() {
     document.getElementById("btnModeAtlas").classList.toggle("active", state.viewMode === "atlas");
     document.getElementById("btnModeOverlay").classList.toggle("active", state.viewMode === "overlay");
@@ -2074,6 +2860,12 @@
       tab.tabIndex = active ? 0 : -1;
     });
     if (online) {
+      const drawerEl = document.getElementById("overlaySettingsDrawer");
+      const gearBtn = document.getElementById("btnOverlayDrawer");
+      if (drawerEl && !drawerEl.hidden) {
+        drawerEl.hidden = true;
+        if (gearBtn) gearBtn.setAttribute("aria-expanded", "false");
+      }
       setGpsDrawMode(false);
       closePresetSegments();
       closePoiCard();
@@ -2300,7 +3092,7 @@
   function openUpload() {
     if (workshop.draft) { byId("wsTitle").focus(); return; }
     const gps = state.gps;
-    if (!gps || gps.waypoints.length < 2 || gps.route_name.startsWith("预设·") || gps.route_id.startsWith("workshop_")) {
+    if (!gps || gps.waypoints.length < 2 || gps.preset_origin || gps.route_name.startsWith("预设·") || gps.route_id.startsWith("workshop_")) {
       setPane("routes");
       showToast({ title: "先规划一条自己的路线", detail: "在「我的路线」点「画线」，添加至少 2 站后即可上传" });
       return;
@@ -2355,9 +3147,19 @@
     }
   }
 
-  function initWorkshop(rules) {
+  function initWorkshop(rules, boot) {
     workshop.rules = { ...rules, content: rules.content.map(([p, reason]) => [new RegExp(p, "u"), reason]) };
     buildWorkshopFilters();
+    if (window.XingtuWorkshopAuthorModule) {
+      workshop.authorCtrl = window.XingtuWorkshopAuthorModule.mount({
+        boot,
+        rules,
+        state,
+        onPreview: (id) => previewWorkshopRoute(String(id)),
+        onToast: showToast,
+        onBackToAll: () => readWorkshopList(),
+      });
+    }
     const tabs = [...document.querySelectorAll("[data-pane]")];
     tabs.forEach((button, i) => {
       button.onclick = () => setPane(button.dataset.pane);
@@ -2404,16 +3206,54 @@
     resizeCanvas();
     const bootResp = await fetch("/api/bootstrap", { cache: "no-store" });
     const boot = await bootResp.json();
+    state.featureModules = boot.feature_modules || {};
+    if (state.featureModules.route_segments) {
+      byId("btnGpsBreak").hidden = false;
+      byId("btnGpsBreak").onclick = () => changeRoute("segment/break", {
+        enabled: !state.gps.segment_break_pending, gps_version: state.knownGpsVersion,
+      });
+    }
+    if (state.featureModules.route_editing) {
+      drawingTab = crypto.randomUUID();
+      byId("btnGpsRename").hidden = false;
+      byId("btnGpsRename").onclick = () => {
+        const gps_version = state.knownGpsVersion;
+        const name = window.prompt("路线名（1–30 个字符）", state.gps.route_name);
+        if (name !== null) return changeRoute("rename", { name, gps_version });
+      };
+      byId("gpsDrawStatus").querySelector("span").textContent =
+        "左键加站 · 拖动移站 · 右键删站，空白处撤回 · Alt 点连线插站 · 按住 Shift 吸附";
+      byId("gpsGuideBanner").querySelector("span").textContent =
+        "选好点位后点「画线」，在地图上连点加站。点「完成画线」后，切回游戏跟随小地图领航。";
+      setInterval(() => { if (state.gpsDrawMode && !document.hidden) syncDrawing(true); }, 10000);
+      document.addEventListener("visibilitychange", () => {
+        if (state.gpsDrawMode) syncDrawing(!document.hidden);
+      });
+      window.addEventListener("pagehide", () => { if (state.gpsDrawMode) syncDrawing(false); });
+    }
+    if (state.featureModules.route_reverse) {
+      byId("btnGpsReverse").hidden = false;
+      byId("btnGpsReverse").onclick = () => {
+        if (state.previewRoute) closePresetSegments();
+        return changeRoute("reverse");
+      };
+    }
     state.areas = boot.areas || [];
     for (const a of state.areas) state.areaMap[a.area_id] = a;
     state.filterGroups = boot.filter_groups || [];
     for (const g of state.filterGroups) state.groupMeta[g.id] = g;
     state.filters = boot.filters;
+    state.featureModules = boot.feature_modules;
+    initModuleControls(boot.feature_modules);
     state.stats = boot.stats;
     state.detectRadiusM = boot.minimap_detect_radius_m;
+    state.appVersion = boot.app_version || "";
+    state.releaseNotes = boot.release_notes || "";
+    syncWebUpdateUi(boot.update_available || null);
     state.laneHalfWidthM = boot.lane_half_width_m;
-    initDetectRange();
+    initDetectRange(boot);
     initKiboBrowser(boot.kibo_species_by_area || {});
+    initCollectBrowser(boot.collect_items_by_area || {});
 
     buildAreaTabs();
     populateGpsPresetRoutes();
@@ -2422,7 +3262,7 @@
     renderAutoFeed();
     renderGpsPanel();
     await refreshLive();
-    initWorkshop(boot.workshop_rules);
+    initWorkshop(boot.workshop_rules, boot);
 
     if (state.viewMode === "overlay") {
       focusRealisticBigMapZoom();
@@ -2459,11 +3299,114 @@
       });
     };
     document.getElementById("btnClearAll").onclick = () => {
-      pushFilterPatch({ active_groups: [], selected_kibo_species: [] });
+      pushFilterPatch({ active_groups: [], selected_kibo_species: [], selected_collect_items: [] });
     };
 
-    for (const key of ["overlay_enabled", "overlay_bigmap_enabled", "overlay_minimap_gps_enabled"]) {
-      document.getElementById(key).onchange = (event) => pushFilterPatch({ [key]: event.target.checked });
+    for (const key of [
+      "overlay_enabled",
+      "overlay_bigmap_enabled",
+      "overlay_minimap_gps_enabled",
+      "minimap_lane_enabled",
+      "star_compass_enabled",
+      "special_kibo_radar_enabled",
+    ]) {
+      const el = document.getElementById(key);
+      if (el) el.onchange = (event) => pushFilterPatch({ [key]: event.target.checked });
+    }
+    const laneOpacityEl = document.getElementById("minimap_lane_opacity");
+    if (laneOpacityEl) {
+      laneOpacityEl.oninput = () => {
+        const out = document.getElementById("laneOpacityOut");
+        if (out) out.value = `${Math.round(Number(laneOpacityEl.value) * 100)}%`;
+      };
+      laneOpacityEl.onchange = () => pushFilterPatch({ minimap_lane_opacity: Number(laneOpacityEl.value) });
+    }
+    const drawerEl = document.getElementById("overlaySettingsDrawer");
+    const gearBtn = document.getElementById("btnOverlayDrawer");
+    const closeDrawerBtn = document.getElementById("btnCloseOverlayDrawer");
+    const setOverlayDrawer = (open) => {
+      if (!drawerEl || !gearBtn) return;
+      drawerEl.hidden = !open;
+      gearBtn.setAttribute("aria-expanded", String(open));
+      gearBtn.classList.toggle("active", open);
+    };
+    if (gearBtn) {
+      gearBtn.onclick = () => setOverlayDrawer(Boolean(drawerEl?.hidden));
+    }
+    if (closeDrawerBtn) {
+      closeDrawerBtn.onclick = () => setOverlayDrawer(false);
+    }
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        const updBackdrop = document.getElementById("webUpdateBackdrop");
+        if (updBackdrop && !updBackdrop.hidden) {
+          closeWebUpdateModal();
+          return;
+        }
+      }
+      if (ev.key === "Escape" && drawerEl && !drawerEl.hidden) {
+        setOverlayDrawer(false);
+      }
+    });
+    const verBadgeBtn = document.getElementById("webVerBadge");
+    const webUpdateBannerBtn = document.getElementById("webUpdateBanner");
+    const closeUpdateModalBtn = document.getElementById("btnCloseUpdateModal");
+    const dismissUpdateModalBtn = document.getElementById("btnDismissUpdateModal");
+    const manualCheckBtn = document.getElementById("btnManualCheckUpdate");
+    const updBackdropEl = document.getElementById("webUpdateBackdrop");
+    if (verBadgeBtn) {
+      verBadgeBtn.onclick = () => openWebUpdateModal(state.updateAvailable ? "update" : "history");
+    }
+    if (webUpdateBannerBtn) {
+      webUpdateBannerBtn.onclick = () => openWebUpdateModal("update");
+    }
+    if (closeUpdateModalBtn) closeUpdateModalBtn.onclick = closeWebUpdateModal;
+    if (dismissUpdateModalBtn) dismissUpdateModalBtn.onclick = closeWebUpdateModal;
+    if (updBackdropEl) {
+      updBackdropEl.onclick = (ev) => {
+        if (ev.target === updBackdropEl) closeWebUpdateModal();
+      };
+    }
+    if (manualCheckBtn) {
+      manualCheckBtn.onclick = async () => {
+        const statusEl = document.getElementById("webCheckStatus");
+        manualCheckBtn.disabled = true;
+        if (statusEl) statusEl.textContent = "正在检查新版本…";
+        try {
+          const resp = await fetch("/api/update/check", { method: "POST", cache: "no-store" });
+          const res = await resp.json();
+          syncWebUpdateUi(res.update_available || null);
+          if (res.status === "available" && res.update_available) {
+            openWebUpdateModal("update");
+          } else if (res.status === "current") {
+            if (statusEl) statusEl.textContent = `已是最新版本 ${res.current_version || state.appVersion}`;
+          } else if (res.status === "disabled") {
+            if (statusEl) statusEl.textContent = "已在设置中关闭更新检查";
+          } else {
+            if (statusEl) statusEl.textContent = "检查失败，请稍后重试";
+          }
+        } catch {
+          if (statusEl) statusEl.textContent = "检查失败，请检查网络连接";
+        } finally {
+          manualCheckBtn.disabled = false;
+        }
+      };
+    }
+    const initParams = new URLSearchParams(window.location.search);
+    if (initParams.get("update") === "1" && !state.updateAvailable) {
+      openWebUpdateModal("history");
+    }
+    if (initParams.get("drawer") === "1" && initParams.get("tab") !== "workshop") {
+      setOverlayDrawer(true);
+    }
+    const autoFeedToggle = document.getElementById("btnToggleAutoFeed");
+    const autoFeedBox = document.getElementById("autoFeed");
+    if (autoFeedToggle && autoFeedBox) {
+      autoFeedToggle.onclick = () => {
+        const nextOpen = autoFeedBox.hidden;
+        autoFeedBox.hidden = !nextOpen;
+        autoFeedToggle.setAttribute("aria-expanded", String(nextOpen));
+      };
     }
     document.getElementById("chkRoutes").onchange = (e) => pushFilterPatch({ show_routes: e.target.checked });
     document.getElementById("chkHideDone").onchange = (e) => pushFilterPatch({ hide_done: e.target.checked });

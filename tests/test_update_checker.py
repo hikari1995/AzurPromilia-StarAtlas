@@ -14,10 +14,10 @@ import uuid
 import zipfile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QDesktopServices, QFontDatabase
-from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QAbstractButton, QLabel, QScrollArea, QWidget
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QDesktopServices, QFontDatabase
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QAbstractButton, QLabel, QScrollArea, QWidget
 
 from ap_map_overlay import app_meta, update_checker as updates
 from ap_map_overlay.app_meta import APP_VERSION
@@ -88,7 +88,7 @@ class UpdateTests(unittest.TestCase):
         self.addCleanup(hub.deleteLater)
         self.addCleanup(hub.close)
         hub.show()
-        hub.select_tab(3)
+        hub.select_tab(6)
         self.app.processEvents()
         return hub
 
@@ -237,9 +237,9 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(hub.update_btn.text(), "发现新版 v1.10.0")
         self.assertEqual(hub.update_btn.objectName(), "release")
         with patch.object(QDesktopServices, "openUrl", return_value=True) as opened:
-            for size in [(940, 580), (860, 540)]:
+            for size in [(1000, 660), (920, 600)]:
                 hub.resize(*size)
-                for page_index, target in [(3, hub.update_btn), (0, hub.update_chip)]:
+                for page_index, target in [(6, hub.update_btn), (0, hub.update_chip)]:
                     hub.select_tab(page_index)
                     self.app.processEvents()
                     page = hub.pages.currentWidget()
@@ -348,7 +348,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_release_notes_button_and_startup_popup_once(self):
         versions = [entry["version"] for entry in app_meta.RELEASE_NOTES]
-        self.assertEqual(versions[:2], ["v1.1.1", "v1.1.0"])
+        self.assertEqual(versions[:2], ["v1.2.0", "v1.1.1"])
 
         # Automated offscreen test mode does not auto-popup by default.
         hub_default = self.window()
@@ -384,6 +384,7 @@ class UpdateTests(unittest.TestCase):
         self.assertIsInstance(history, ReleaseNotesDialog)
         self.assertEqual(history.mode, "history")
         text = history.content_edit.toPlainText()
+        self.assertIn("v1.2.0", text)
         self.assertIn("v1.1.1", text)
         self.assertIn("v1.1.0", text)
         self.assertIn("v1.0.1", text)
@@ -417,6 +418,44 @@ class UpdateTests(unittest.TestCase):
         QTest.qWait(400)
         self.assertEqual(hub.download_url, "")
         self.assertEqual(hub.update_btn.text(), "检查更新")
+        self.assertTrue(hub.update_banner.isHidden())
+
+    def test_desktop_banner_and_web_live_update_sharing(self):
+        from fastapi.testclient import TestClient
+        from ap_map_overlay.vision_engine import VisionSnapshot
+        from ap_map_overlay.web_server import create_web_app
+        from types import SimpleNamespace
+
+        os.environ["AP_DISABLE_UPDATE_CHECK"] = "0"
+        self.reply("9.9.0", changelog="• 第一条醒目新功能\n• 第二条修复")
+        eng = SimpleNamespace(get_snapshot=VisionSnapshot, gps=GpsNavigator(self.db, self.root / "g_web.json"))
+        client = TestClient(create_web_app(self.db, eng, gps=eng.gps))
+        self.assertIsNone(client.get("/api/live").json()["update_available"])
+
+        hub = self.window()
+        self.wait_for(lambda: bool(hub.download_url), 5)
+        self.assertTrue(hub.update_banner.isVisible())
+        self.assertIn("v9.9.0", hub.banner_title.text())
+        self.assertIn("第一条醒目新功能", hub.banner_summary.text())
+        self.assertIn("新版", hub.nav[6].text())
+
+        live_upd = client.get("/api/live").json()["update_available"]
+        self.assertEqual(live_upd["version"], "v9.9.0")
+        self.assertIn("第一条醒目新功能", live_upd["changelog"])
+
+        # Dismissing banner hides only the banner while keeping top chip & web notice active.
+        hub.banner_dismiss_btn.click()
+        self.app.processEvents()
+        self.assertTrue(hub.update_banner.isHidden())
+        self.assertTrue(hub.update_chip.isVisible())
+
+        # Opting out clears both desktop indicators and shared web update cache immediately.
+        hub.switches["auto_check_update"].click()
+        self.app.processEvents()
+        self.assertTrue(hub.update_chip.isHidden())
+        self.assertEqual(hub.nav[6].text(), "关于")
+        self.assertIsNone(client.get("/api/live").json()["update_available"])
+        self.assertEqual(client.post("/api/update/check").json()["status"], "disabled")
 
     def test_private_release_paths_and_encoded_markers(self):
         for name in ("ops_cloudflare", "state", "logs", "design_reference", "ADMIN_KEY.txt", "private_secret_test"):

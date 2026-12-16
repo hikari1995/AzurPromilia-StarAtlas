@@ -7,8 +7,8 @@ import logging
 import math
 from typing import Iterator
 
-from PyQt5.QtCore import QPointF, QRectF, Qt
-from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen
 
 from .star_compass import CompassTarget, ICON_PATH, StarCompassState, relative_bearing
 
@@ -80,8 +80,8 @@ class _StarCompassSmoother:
 
 
 def _canvas(width: int, height: int) -> QImage:
-    image = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
-    image.fill(Qt.transparent)
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
     return image
 
 
@@ -98,7 +98,7 @@ def _arc(radius: int, font_px: int, special: bool) -> QImage:
     half_height = max(10 * unit, radius * (1 - math.cos(math.radians(12))) + 4 * unit)
     image = _canvas(2 * math.ceil(half_width + 4 * unit), 2 * math.ceil(half_height + 2 * unit))
     painter = QPainter(image)
-    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.translate(image.width()/2, image.height()/2)
     circle = QRectF(-radius, 0, 2 * radius, 2 * radius)
     arc = QPainterPath()
@@ -110,7 +110,7 @@ def _arc(radius: int, font_px: int, special: bool) -> QImage:
         for stop, color, weight in ((0, first, 0), (.24, first, .52), (.48, first, 1),
                                     (.67, last, .9), (.85, last, .37), (1, last, 0)):
             tint.setColorAt(stop, _tint(color, round(alpha * weight)))
-        painter.setPen(QPen(tint, pen_width * unit, Qt.SolidLine, Qt.RoundCap))
+        painter.setPen(QPen(tint, pen_width * unit, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawPath(arc)
     tip = QPainterPath()
     tip.moveTo(0, -9.2 * unit)
@@ -118,7 +118,7 @@ def _arc(radius: int, font_px: int, special: bool) -> QImage:
     tip.lineTo(0, 3.1 * unit)
     tip.lineTo(-8.1 * unit, 6.3 * unit)
     tip.closeSubpath()
-    painter.setPen(QPen(QColor(15, 22, 32, 215), 1.8 * unit, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setPen(QPen(QColor(15, 22, 32, 215), 1.8 * unit, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     painter.setBrush(QColor(first))
     painter.drawPath(tip)
     painter.end()
@@ -129,7 +129,7 @@ def _arc(radius: int, font_px: int, special: bool) -> QImage:
 def _glyph(char: str, font_px: int, special: bool) -> tuple[QImage, float]:
     font = QFont("Segoe UI")
     font.setPixelSize(font_px)
-    font.setWeight(QFont.DemiBold)
+    font.setWeight(QFont.Weight.DemiBold)
     metrics = QFontMetricsF(font)
     pad = math.ceil(font_px * .22)
     advance = metrics.horizontalAdvance(char)
@@ -137,8 +137,8 @@ def _glyph(char: str, font_px: int, special: bool) -> tuple[QImage, float]:
     path = QPainterPath()
     path.addText(pad, pad + metrics.ascent(), font, char)
     painter = QPainter(image)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setPen(QPen(QColor(12, 21, 30, 140), font_px * .22, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor(12, 21, 30, 140), font_px * .22, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     painter.strokePath(path, painter.pen())
     painter.fillPath(path, QColor("#FFF2C2" if special else "#D9FFF5"))
     painter.end()
@@ -151,13 +151,13 @@ def _icon_source(path) -> QImage:
         source = QImage.fromData(path.read_bytes(), "PNG")
         if not source.isNull() and source.hasAlphaChannel() and any(
                 source.pixelColor(x, y).alpha() for y in range(source.height()) for x in range(source.width())):
-            return source.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            return source.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
     except OSError:
         pass
     logging.getLogger(__name__).error("无法读取奇波图标 %s，已绘制备用徽标", path)
     image = _canvas(32, 36)
     painter = QPainter(image)
-    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     outline = QPainterPath()
     outline.moveTo(3, 5)
     outline.lineTo(13, 11)
@@ -174,7 +174,7 @@ def _icon_source(path) -> QImage:
 
 @lru_cache(maxsize=12)
 def _icon(height: int) -> QImage:
-    return _icon_source(ICON_PATH).scaledToHeight(max(1, height), Qt.SmoothTransformation)
+    return _icon_source(ICON_PATH).scaledToHeight(max(1, height), Qt.TransformationMode.SmoothTransformation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,10 +186,11 @@ class CompassSprite:
     opacity: float
 
 
-def compass_sprites(state: StarCompassState, width: float, height: float) -> Iterator[CompassSprite]:
+def compass_sprites(state: StarCompassState, width: float, height: float,
+                    radius_scale: float = 1., offset_y: int = 0) -> Iterator[CompassSprite]:
     if state.is_empty or min(width, height) <= 0:
         return
-    base_radius = round(min(width, height) * .16)
+    base_radius = round(min(width, height) * .16 * radius_scale)
     font_px = max(13, min(30, round(min(width, height) * 18 / 1080)))
     unit = font_px / 17
     near = state.gps and state.kibo and abs(relative_bearing(state.gps.angle_deg, state.kibo.angle_deg)) < 24
@@ -201,7 +202,7 @@ def compass_sprites(state: StarCompassState, width: float, height: float) -> Ite
             radius += round((34 if special else -20) * unit)
         angle = math.radians(target.angle_deg)
         ux, uy = math.sin(angle), -math.cos(angle)
-        ax, ay = width/2 + radius * ux, height/2 + radius * uy
+        ax, ay = width/2 + radius * ux, height/2 + offset_y + radius * uy
         yield CompassSprite(_arc(radius, font_px, special), ax, ay, target.angle_deg, target.opacity)
         offset = (44 if special else 27) * unit
         lx, ly = ax + ux * offset, ay + uy * offset
@@ -219,10 +220,11 @@ def compass_sprites(state: StarCompassState, width: float, height: float) -> Ite
             cursor += advance
 
 
-def paint_star_compass(painter: QPainter, state: StarCompassState, width: float, height: float):
-    for sprite in compass_sprites(state, width, height):
+def paint_star_compass(painter: QPainter, state: StarCompassState, width: float, height: float,
+                       radius_scale: float = 1., offset_y: int = 0):
+    for sprite in compass_sprites(state, width, height, radius_scale, offset_y):
         painter.save()
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.setOpacity(sprite.opacity)
         painter.translate(sprite.cx, sprite.cy)
         painter.rotate(sprite.rotation)

@@ -23,6 +23,8 @@ import numpy as np
 
 import logging
 from . import diagnostics, profiles
+from .feature_modules import is_enabled
+from .modules.sweep_footprint import SweepFootprintTracker
 from .hotkeys import DEFAULT_HOTKEYS, validate_hotkeys
 from .profiles import daily_reset_key
 from .app_meta import APP_VERSION, STATIC_DIR, resource_root, state_dir
@@ -34,6 +36,8 @@ PROJECT_ROOT = STATE_DIR.parent
 RAW_APBM_DIR = resource_root() / "raw_apbm"
 NATIVE_ATLAS_DIR = resource_root() / "native_atlas"
 KIBO_PIXEL_DIR = STATIC_DIR / "assets" / "kibo_pixels"
+COLLECT_ICON_DIR = STATIC_DIR / "assets" / "collect_icons"
+_COLLECT_EXCLUDED_NAMES = frozenset({"树根障碍", "巨石", "焰哞哞的红果", "巨大金麦"})
 
 AREA_KEY_TO_ID = {
     "xysg": 100000,
@@ -158,17 +162,16 @@ FILTER_GROUPS: list[dict[str, Any]] = [
     },
     {
         "id": "explore_misc",
-        "label": "调查与修复",
+        "label": "观景与阅读",
         "color": "#9DB4C8",
-        "icon": "game/build_hud_repair.png",
+        "icon": "viewpoint.png",
         "default_on": False,
         "auto_verify_supported": False,
         "categories": [
-            "sparkle_investigation",
-            "repair_building",
-            "reading",
             "viewpoint",
-            "photo_spot",
+            "reading",
+            "fine_book",
+            "letter",
         ],
     },
     {
@@ -187,7 +190,7 @@ FILTER_GROUPS: list[dict[str, Any]] = [
         "icon": "game/mapnode_picking.png",
         "default_on": False,
         "auto_verify_supported": False,
-        "categories": ["collect", "mining_yard"],
+        "categories": ["collect"],
     },
     {
         "id": "teleport",
@@ -296,6 +299,15 @@ def _kibo_species_info(name: str, record: dict) -> dict:
                 e1=record.get("e1", ""), e2=record.get("e2", ""), no=record.get("no", ""))
 
 
+def _collect_item_info(name: str, record: dict, fallback_icon: str) -> dict:
+    filename = record.get("file", "")
+    icon_file = (filename if isinstance(filename, str) and re.fullmatch(r"[a-z0-9_]+\.png", filename)
+                 and (COLLECT_ICON_DIR / filename).is_file() else None)
+    return dict(name=name, icon_file=icon_file,
+                icon_url=f"/static/assets/collect_icons/{icon_file}" if icon_file else f"/assets/icon/{fallback_icon}",
+                cat=str(record.get("cat") or "其他"))
+
+
 def _clean_poi_name(category: str, raw_name: str, cat_label: str) -> str:
     """Strip unpacker internal IDs ('玩法 10231', '观景点 · GJ11028', '采集物 2200088', '1') for pure native labels."""
     name = raw_name.strip()
@@ -351,9 +363,9 @@ def _resolve_icon_and_tier(category: str, group_id: str, name: str, raw_pt: dict
         return "game/mapnode_csd.png", "normal"
     if category == "repair_building":
         return "game/build_hud_repair.png", "normal"
-    if category == "reading":
+    if category in ("reading", "fine_book", "letter"):
         return "reading.png", "normal"
-    if category in ("viewpoint", "photo_spot"):
+    if category == "viewpoint":
         return "viewpoint.png", "normal"
     if category == "mining_yard":
         return "game/mapnode_collection02.png", "normal"
@@ -420,6 +432,8 @@ class MapDatabase:
         self.pois_by_area: dict[int, list[PoiEntry]] = {}
         self.kibo_species_by_area: dict[int, list[dict]] = {}
         self._kibo_species: dict[str, dict] = {}
+        self.collect_items_by_area: dict[int, list[dict]] = {}
+        self._collect_items: dict[str, dict] = {}
         self.poi_by_id: dict[str, PoiEntry] = {}
         self.auto_verify_pois_by_area: dict[int, list[PoiEntry]] = {}
         self.routes_by_area: dict[int, list[dict[str, Any]]] = {}
@@ -437,6 +451,8 @@ class MapDatabase:
         self.auto_history: list[dict[str, Any]] = []
         self.active_groups: set[str] = {g["id"] for g in FILTER_GROUPS if g["default_on"]}
         self.selected_kibo_species: list[str] = []
+        self.selected_collect_items: list[str] = []
+        self.collect_display_mode: str = "points"
         self.overlay_enabled = True
         self.overlay_bigmap_enabled = True
         self.overlay_minimap_gps_enabled = True
@@ -462,7 +478,9 @@ class MapDatabase:
         self.capture_mode = "auto"
         self.capture_target_title = self.capture_target_class = ""
         self.capture_target_hwnd = 0  # Valid only for the current Windows session.
-        self._defaults = self.get_filter_state()
+        for key, value in profiles.MODULE_DEFAULTS.items():
+            setattr(self, key, value)
+        self._defaults = self._saved_settings()
         self.daily_chest_reset_key = daily_reset_key()
         self._next_reset_check = 0.0
         self.active_profile_id = "default"
@@ -478,6 +496,8 @@ class MapDatabase:
         self._daily_ids = {p.id for p in self.poi_by_id.values() if p.category == "daily_chest"}
         self._load_routes()
         self._load_or_init_progress()
+        self.footprint_tracker = SweepFootprintTracker(self.areas)
+        self._trips = {self.active_profile_id: self.footprint_tracker}
         diagnostics.sync_settings(self)
 
     @property
@@ -543,6 +563,25 @@ class MapDatabase:
         poi_dir = RAW_APBM_DIR / "maps" / "poi"
         manifest = KIBO_PIXEL_DIR / "manifest.json"
         records = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
+        collect_manifest = COLLECT_ICON_DIR / "manifest.json"
+        collect_records = json.loads(collect_manifest.read_text(encoding="utf-8")) if collect_manifest.is_file() else {}
+        official_goals: dict[str, str] = {}
+        reg_path = poi_dir / "region-exploration-data.js"
+        if reg_path.is_file():
+            reg_txt = reg_path.read_text(encoding="utf-8")
+            m_reg = re.search(r"RegionExplorationData\s*=\s*(\{.*\})\s*;?\s*$", reg_txt, re.S)
+            if m_reg:
+                try:
+                    reg_doc = json.loads(m_reg.group(1))
+                    for subregs in reg_doc.get("maps", {}).values():
+                        for sr in subregs:
+                            for goal in sr.get("goals", []):
+                                for gpt in goal.get("points", []):
+                                    gpid = str(gpt.get("id") or "")
+                                    if gpid:
+                                        official_goals[gpid] = str(gpt.get("name") or "").strip()
+                except Exception:
+                    log.debug("解析区域探索度表失败，跳过官方目标名称补充", exc_info=True)
         for aid in (100000, 101000, 200000):
             js_path = poi_dir / f"tc-{aid}.js"
             if not js_path.exists() or aid not in self.areas:
@@ -556,12 +595,35 @@ class MapDatabase:
             area_list: list[PoiEntry] = []
             auto_list: list[PoiEntry] = []
             species_counts: Counter[str] = Counter()
+            collect_counts: Counter[str] = Counter()
+            collect_fallbacks: dict[str, str] = {}
 
             for pt in payload.get("points", []):
+                raw_meta = pt.get("raw") if isinstance(pt.get("raw"), dict) else {}
+                if raw_meta.get("isstory") == 1:
+                    continue
                 cat = str(pt.get("category") or "")
+                raw_display = str(pt.get("displayName") or "").strip()
+                pid = str(pt["id"])
+                if cat == "collect" and raw_display == "金质宝箱":
+                    cat = "chest"
                 gid = CATEGORY_TO_GROUP.get(cat)
                 if not gid:
                     continue
+                if "-测试玩法" in raw_display:
+                    continue
+                if cat == "playable" and pid not in official_goals and re.fullmatch(r"玩法\s*\d+", raw_display):
+                    continue
+                if cat == "teleport":
+                    if raw_meta.get("initStatus") == 1:
+                        continue
+                    if raw_display == "传送点" and pid not in official_goals:
+                        continue
+                if cat == "collect":
+                    if raw_meta.get("initStatus") == 1:
+                        continue
+                    if raw_display in _COLLECT_EXCLUDED_NAMES or re.fullmatch(r"采集物\s*\d+", raw_display):
+                        continue
                 xyz = pt.get("xyz")
                 if not xyz or len(xyz) < 3:
                     continue
@@ -572,14 +634,20 @@ class MapDatabase:
                 else:
                     z7x, z7y = npx, npy
 
-                pid = str(pt["id"])
-                raw_name = str(pt.get("displayName") or pt.get("categoryLabel") or cat).strip()
-                cat_label = str(pt.get("categoryLabel") or GROUP_META[gid]["label"]).strip()
+                goal_name = official_goals.get(pid, "")
+                if cat == "playable" and goal_name and not re.fullmatch(r"玩法\s*\d+", goal_name):
+                    raw_name = goal_name
+                else:
+                    raw_name = raw_display or str(pt.get("categoryLabel") or cat).strip()
+                cat_label = "宝箱" if cat == "chest" else str(pt.get("categoryLabel") or GROUP_META[gid]["label"]).strip()
                 name = _clean_poi_name(cat, raw_name, cat_label)
                 icon_rel, tier = _resolve_icon_and_tier(cat, gid, name, pt)
                 subtitle = _extract_subtitle(pt)
                 species = split_kibo_species(name) if gid == "capturable_kibo" else ()
                 species_counts.update(species)
+                if gid == "collect":
+                    collect_counts[name] += 1
+                    collect_fallbacks.setdefault(name, icon_rel)
 
                 entry = PoiEntry(
                     id=pid,
@@ -623,6 +691,18 @@ class MapDatabase:
             self.kibo_species_by_area[aid] = [
                 dict(self._kibo_species[s], count=n)
                 for s, n in sorted(species_counts.items(), key=lambda item: (-item[1], item[0]))
+            ]
+            for item_name in collect_counts:
+                if item_name not in self._collect_items:
+                    self._collect_items[item_name] = _collect_item_info(
+                        item_name, collect_records.get(item_name, {}), collect_fallbacks.get(item_name, "game/mapnode_picking.png")
+                    )
+            self.collect_items_by_area[aid] = [
+                dict(self._collect_items[item_name], count=n)
+                for item_name, n in sorted(
+                    collect_counts.items(),
+                    key=lambda item: (item[0] == "灌木", -item[1], item[0]),
+                )
             ]
 
     def _load_routes(self) -> None:
@@ -674,12 +754,17 @@ class MapDatabase:
                     routes.append(daily_route(self.areas[aid], chests))
 
     def _active_data(self) -> dict:
-        return dict(self.get_filter_state(), done_map=self.done_map, verified_undone=self.verified_undone,
+        return dict(self._saved_settings(), done_map=self.done_map, verified_undone=self.verified_undone,
                     auto_history=self.auto_history[-200:], daily_chest_reset_key=self.daily_chest_reset_key)
 
     def _prepare_profile(self, saved: dict) -> dict:
         """Upgrade old single-account saves in memory, without sharing collections across accounts."""
         data = {k: saved.get(k, v) for k, v in self._defaults.items()}
+        for key, default in profiles.MODULE_DEFAULTS.items():
+            try:
+                data[key] = profiles.module_setting(key, data[key])
+            except ValueError:
+                data[key] = default
         try:
             data["minimap_lane_opacity"] = profiles.lane_opacity(data["minimap_lane_opacity"])
         except (ValueError, OverflowError):
@@ -701,6 +786,9 @@ class MapDatabase:
         data["active_groups"] = sorted(groups.intersection(GROUP_META))
         # A local save can outlive an installed region or data pack.
         data["selected_kibo_species"] = self._validate_species(data["selected_kibo_species"], require_known=False)
+        data["selected_collect_items"] = self._validate_collect_items(data["selected_collect_items"], require_known=False)
+        if data.get("collect_display_mode") not in ("points", "zones"):
+            data["collect_display_mode"] = "points"
         done = saved.get("done_map", {})
         undone = saved.get("verified_undone", {})
         history = saved.get("auto_history", [])
@@ -833,6 +921,13 @@ class MapDatabase:
             return [{"id": pid, "name": name, "active": pid == self.active_profile_id}
                     for pid, name in self._names.items()]
 
+    def clear_footprint(self, area_id: int | None = None) -> None:
+        if is_enabled("sweep_footprint"):
+            with self._lock:
+                self.footprint_tracker.clear(area_id)
+                # Wake both settled M-map renderers, including capture timeouts.
+                self._state_version += 1
+
     @contextmanager
     def profile_access(self):
         """Keep the displayed account and the data read or changed together."""
@@ -852,7 +947,11 @@ class MapDatabase:
                                   active_profile_id=active_id,
                                   profile_names=names, inactive_profiles=inactive))
         self.active_profile_id, self._names, self._inactive = active_id, names, inactive
+        self._trips = {pid: trip for pid, trip in self._trips.items() if pid in names}
         if changed:
+            if replacement is not None or active_id not in self._trips:
+                self._trips[active_id] = SweepFootprintTracker(self.areas)
+            self.footprint_tracker = self._trips[active_id]
             self._apply_profile(data)
             self.profile_revision += 1
             diagnostics.sync_settings(self, verbose_changed=True)
@@ -899,7 +998,7 @@ class MapDatabase:
             raise ValueError("不能覆盖程序正在使用的存档")
         with self._lock:
             self.check_daily_chest_reset()
-            settings = self.get_filter_state()
+            settings = self._saved_settings()
             progress = {k: v for k, v in self._active_data().items() if k not in settings}
             self._atomic_json(target, dict(schema=profiles.SCHEMA, version=profiles.VERSION,
                                           name=self._names[self.active_profile_id], settings=settings,
@@ -909,6 +1008,7 @@ class MapDatabase:
     def import_profile_bundle(self, file_path: str | Path, as_new_profile: bool = True) -> str:
         name, data = profiles.load_bundle(Path(file_path), self._defaults, GROUP_META)
         data["selected_kibo_species"] = self._validate_species(data["selected_kibo_species"])
+        data["selected_collect_items"] = self._validate_collect_items(data["selected_collect_items"])
         with self._lock:
             names, pid = self._names.copy(), self.active_profile_id
             if as_new_profile:
@@ -965,10 +1065,13 @@ class MapDatabase:
             best, distance = None, 30.0
             query = self.search_query.casefold()
             selected = set(self.selected_kibo_species)
+            selected_collect = set(self.selected_collect_items)
             for poi in self.pois_by_area.get(area_id, ()):
                 if poi.group_id not in self.active_groups or poi.id in self.done_map:
                     continue
-                if selected and poi.species and poi.habitat_species(selected) is None:
+                if poi.species and ((not selected and not query) or (selected and poi.habitat_species(selected) is None)):
+                    continue
+                if poi.group_id == "collect" and ((not selected_collect and not query) or (selected_collect and poi.name not in selected_collect)):
                     continue
                 if query and not any(query in s.casefold() for s in (poi.name, poi.subtitle, poi.category_label)):
                     continue
@@ -1078,8 +1181,17 @@ class MapDatabase:
             return is_new
 
     def get_filter_state(self) -> dict[str, Any]:
+        settings = self._saved_settings()
+        for module_id, fields in profiles.MODULE_SETTINGS.items():
+            if not is_enabled(module_id):
+                for key in fields:
+                    del settings[key]
+        return settings
+
+    def _saved_settings(self) -> dict[str, Any]:
         with self._lock:
             return {
+                **{key: getattr(self, key) for key in profiles.MODULE_DEFAULTS},
                 **{key: getattr(self, key) for key in DEFAULT_HOTKEYS},
                 "capture_mode": self.capture_mode,
                 "capture_target_title": self.capture_target_title,
@@ -1097,6 +1209,8 @@ class MapDatabase:
                 "search_query": self.search_query,
                 "active_groups": sorted(self.active_groups),
                 "selected_kibo_species": list(self.selected_kibo_species),
+                "selected_collect_items": list(self.selected_collect_items),
+                "collect_display_mode": self.collect_display_mode,
                 "show_routes": self.show_routes,
                 "hide_done": self.hide_done,
                 "auto_verify_kibo_puzzle": self.auto_verify_kibo_puzzle,
@@ -1128,6 +1242,13 @@ class MapDatabase:
             raise ValueError("奇波物种筛选包含未知名称")
         return sorted(set(names))
 
+    def _validate_collect_items(self, names: list[str], *, require_known: bool = True) -> list[str]:
+        if not isinstance(names, list) or any(
+            not isinstance(n, str) or not n or (require_known and n not in self._collect_items) for n in names
+        ):
+            raise ValueError("采集物筛选包含未知名称")
+        return sorted(set(names))
+
     def update_filters(
         self,
         *,
@@ -1138,8 +1259,17 @@ class MapDatabase:
         minimap_lane_opacity: float | None = None,
         star_compass_enabled: bool | None = None,
         special_kibo_radar_enabled: bool | None = None,
+        quiet_hud_enabled: bool | None = None,
+        sweep_footprint_enabled: bool | None = None,
+        sweep_footprint_radius_m: float | None = None,
+        gps_follow_mode: str | None = None,
+        star_compass_radius_scale: float | None = None,
+        star_compass_offset_y: int | None = None,
+        kibo_center_alert_enabled: bool | None = None,
         active_groups: list[str] | None = None,
         selected_kibo_species: list[str] | None = None,
+        selected_collect_items: list[str] | None = None,
+        collect_display_mode: str | None = None,
         show_routes: bool | None = None,
         hide_done: bool | None = None,
         auto_verify_kibo_puzzle: bool | None = None,
@@ -1158,7 +1288,13 @@ class MapDatabase:
         capture_target_hwnd: int | None = None,
     ) -> None:
         with self._lock:
-            previous = self.get_filter_state()
+            previous = self._saved_settings()
+            supplied = locals()
+            module_changes = {
+                key: profiles.module_setting(key, supplied[key])
+                for module_id, fields in profiles.MODULE_SETTINGS.items() if is_enabled(module_id)
+                for key in fields if supplied[key] is not None
+            }
             if minimap_lane_opacity is not None:
                 minimap_lane_opacity = profiles.lane_opacity(minimap_lane_opacity)
             old_hwnd = self.capture_target_hwnd
@@ -1175,6 +1311,10 @@ class MapDatabase:
                 active_groups = [group for group in active_groups if group in GROUP_META]
             if selected_kibo_species is not None:
                 selected_kibo_species = self._validate_species(selected_kibo_species)
+            if selected_collect_items is not None:
+                selected_collect_items = self._validate_collect_items(selected_collect_items)
+            if collect_display_mode is not None and collect_display_mode not in ("points", "zones"):
+                raise ValueError("采集物显示模式必须为 points 或 zones")
             if any(previous[k] != v for k, v in capture.items()):
                 self.capture_target_hwnd = 0
             if capture_target_hwnd is not None:
@@ -1184,7 +1324,7 @@ class MapDatabase:
                                                      or self._lane_opacity_pending):
                 self.minimap_lane_opacity = minimap_lane_opacity
                 changed = True
-            for key, value in {**keys, **capture}.items():
+            for key, value in {**keys, **capture, **module_changes}.items():
                 if previous[key] != value:
                     setattr(self, key, value)
                     changed = True
@@ -1215,6 +1355,21 @@ class MapDatabase:
                 if synced_groups != self.active_groups:
                     self.active_groups = synced_groups
                     changed = True
+            if selected_collect_items is not None and selected_collect_items != self.selected_collect_items:
+                self.selected_collect_items = selected_collect_items
+                changed = True
+            if selected_collect_items is not None and active_groups is None:
+                synced_groups = set(self.active_groups)
+                if selected_collect_items:
+                    synced_groups.add("collect")
+                else:
+                    synced_groups.discard("collect")
+                if synced_groups != self.active_groups:
+                    self.active_groups = synced_groups
+                    changed = True
+            if collect_display_mode is not None and collect_display_mode != self.collect_display_mode:
+                self.collect_display_mode = collect_display_mode
+                changed = True
             if show_routes is not None and bool(show_routes) != self.show_routes:
                 self.show_routes = bool(show_routes)
                 changed = True
@@ -1290,6 +1445,7 @@ class MapDatabase:
         q = self.search_query.lower()
         groups = self.active_groups
         selected = set(self.selected_kibo_species)
+        selected_collect = set(self.selected_collect_items)
         hide_done = self.hide_done
         done_map = self.done_map
         ver_undone = self.verified_undone
@@ -1324,6 +1480,16 @@ class MapDatabase:
                 info = self._kibo_species[species]
                 habitat = dict(species=p.species, display_species=species, pixel_file=info["pixel_file"],
                                icon_url=info["icon_url"], species_filtered=bool(selected))
+            elif p.group_id == "collect":
+                if not selected_collect and not q:
+                    continue
+                if selected_collect and p.name not in selected_collect:
+                    continue
+                info = self._collect_items.get(p.name)
+                if info:
+                    habitat = dict(display_species=p.name, collect_file=info["icon_file"],
+                                   collect_cat=info["cat"], icon_url=info["icon_url"],
+                                   species_filtered=bool(selected_collect))
 
             out.append({
                 "id": p.id,

@@ -30,6 +30,7 @@ from .database import AreaAtlas, MapDatabase, PoiEntry, RAW_APBM_DIR
 from .app_meta import APP_NAME, OVERLAY_TITLE
 from .gps_router import GpsNavigator
 from .star_compass import StarCompass, StarCompassState
+from .modules import sweep_footprint
 from .raw_input_atw import AsyncTimewarpEngine
 
 log = logging.getLogger(__name__)
@@ -1076,6 +1077,8 @@ class VisionEngine:
         # Called once under the frame/profile locks, never by a paint or a poll.
         snap = self._snapshot
         if not self._configure_compass(snap):
+            if sweep_footprint.active(self.db):
+                self.db.footprint_tracker.observe(snap, self.db.sweep_footprint_radius_m, None, now)
             return
         radar = self.db.special_kibo_radar_enabled
         recent_fix = self._compass.radar.has_recent_fix(snap, now)
@@ -1089,6 +1092,9 @@ class VisionEngine:
             if r > 0 and 0 <= round(cx-r) < round(cx+r) <= w and 0 <= round(cy-r) < round(cy+r) <= h:
                 disk = self._extract_minimap_full_246(source, mm_geom=(cx, cy, unit))
         edge = self._compass.observe(snap, disk, now, radar_enabled=radar)
+        if sweep_footprint.active(self.db):
+            self.db.footprint_tracker.observe(snap, self.db.sweep_footprint_radius_m,
+                                              self._compass.radar if radar else None, now)
         self._compass_received_mono = time.perf_counter()
         if edge and self._on_special_kibo is not None:
             self._on_special_kibo()

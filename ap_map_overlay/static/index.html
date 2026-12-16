@@ -13,12 +13,30 @@
 
     <aside class="control-rail" id="controlRail">
       <header class="rail-header">
-        <h1 class="brand-title" id="railTitle">蓝色星原领航台</h1>
-        <button type="button" class="ws-upload" id="openUpload" aria-controls="uploadForm">+ 上传路线</button>
+        <div class="rail-brand-wrap">
+          <h1 class="brand-title" id="railTitle">蓝色星原领航台</h1>
+          <button type="button" class="ver-badge" id="webVerBadge" title="点击查看版本更新日志与检查更新">v1.2.0</button>
+        </div>
+        <button
+          type="button"
+          class="rail-gear-btn"
+          id="btnOverlayDrawer"
+          title="悬浮层与自动核销设置"
+          aria-label="悬浮层与自动核销设置"
+          aria-expanded="false"
+          aria-controls="overlaySettingsDrawer"
+        >⚙</button>
       </header>
+      <button type="button" class="web-update-banner" id="webUpdateBanner" hidden>
+        <span class="wub-left">
+          <strong id="webUpdateTitle">★ 发现新版本</strong>
+          <small id="webUpdateHint">点击查看更新说明并下载</small>
+        </span>
+        <span class="wub-cta">更新 →</span>
+      </button>
       <nav class="rail-tabs" role="tablist" aria-label="星图工具">
-        <button type="button" role="tab" id="tabFilters" data-pane="filters" aria-controls="filterPane" aria-selected="true">点位筛选</button>
-        <button type="button" role="tab" id="tabRoutes" data-pane="routes" aria-controls="gpsPanel" aria-selected="false">我的路线</button>
+        <button type="button" role="tab" id="tabFilters" data-pane="filters" aria-controls="filterPane" aria-selected="true">点位</button>
+        <button type="button" role="tab" id="tabRoutes" data-pane="routes" aria-controls="gpsPanel" aria-selected="false">自建路线</button>
         <button type="button" role="tab" id="tabWorkshop" data-pane="workshop" aria-controls="workshopPane" aria-selected="false">创意工坊</button>
       </nav>
       <div class="local-context">
@@ -26,103 +44,104 @@
           <span class="status-dot"></span>
           <span id="liveModeText">等待《蓝色星原》游戏窗口</span>
         </span>
-
-      <div class="telemetry-line">
-        <span id="telemetryArea">新芽山谷</span>
-        <span id="telemetryCoord">Shift+点击图标秒标完成</span>
-      </div>
-
-      <nav class="area-tabs" id="areaTabs" aria-label="地图区域切换"></nav>
+        <nav class="area-tabs" id="areaTabs" aria-label="地图区域切换"></nav>
       </div>
 
       <section id="filterPane" class="filter-pane" role="tabpanel" aria-labelledby="tabFilters">
-      <div class="search-wrap">
-        <input
-          type="text"
-          id="searchInput"
-          class="search-input"
-          placeholder="搜索奇波、金质宝箱、木桩、包菜…"
-          autocomplete="off"
-        />
-        <button type="button" id="searchClear" class="search-clear" aria-label="清空搜索">×</button>
-      </div>
-
-      <div class="section-head">
-        <span>图层筛选 · <span id="activeProfile"></span></span>
-        <div>
-          <button type="button" class="text-btn" id="btnSelectCore">核心探索</button>
-          <span style="color: var(--ink-muted); margin: 0 3px;">/</span>
-          <button type="button" class="text-btn" id="btnClearAll">全关</button>
+        <div class="search-wrap">
+          <input
+            type="text"
+            id="searchInput"
+            class="search-input"
+            placeholder="搜索奇波、宝箱、星律、采集物…"
+            autocomplete="off"
+          />
+          <button type="button" id="searchClear" class="search-clear" aria-label="清空搜索">×</button>
         </div>
-      </div>
 
-      <div class="filter-grid" id="filterGrid"></div>
-      <button type="button" id="kiboBrowse" class="filter-chip kibo-browse" aria-expanded="false" aria-controls="kiboPanel">
-        <span class="chip-left">
-          <img class="chip-icon" src="/assets/icon/kibo.png" alt="" />
-          <span class="chip-label">按物种显示奇波</span>
-        </span>
-        <span class="kibo-browse-right">
-          <span class="chip-count" id="kiboBrowseCount">未选</span>
-        </span>
-      </button>
-      <section id="kiboPanel" class="kibo-panel" aria-label="奇波物种图鉴" hidden>
-        <div class="kibo-tools">
-          <input id="kiboSearch" type="search" autocomplete="off" aria-label="搜奇波名" placeholder="搜奇波名，如布鲁达、幻蝶…" />
-          <button type="button" id="kiboClear" class="text-btn">清空</button>
+        <div class="section-head">
+          <span>图层 · <span id="activeProfile"></span></span>
+          <div>
+            <button type="button" class="text-btn" id="btnSelectCore">核心探索</button>
+            <span style="color: var(--ink-muted); margin: 0 3px;">·</span>
+            <button type="button" class="text-btn" id="btnClearAll">全关</button>
+          </div>
         </div>
-        <div id="kiboElements" class="kibo-elements" role="group" aria-label="按元素筛选"></div>
-        <div id="kiboCards" class="kibo-cards" role="group" aria-label="本区物种"></div>
-        <p id="kiboEmpty" hidden>本区没有匹配的奇波</p>
-      </section>
 
-      <div class="toggle-list">
-        <label class="switch-row"><span>点位投影总开关</span><input type="checkbox" id="overlay_enabled" /></label>
-        <label class="switch-row"><span>大地图点位实时投影</span><input type="checkbox" id="overlay_bigmap_enabled" /></label>
-        <label class="switch-row"><span>小地图 GPS 实时领航</span><input type="checkbox" id="overlay_minimap_gps_enabled" /></label>
-        <label class="switch-row">
-          <span>显示内置扫图路线（含箭头）</span>
-          <input type="checkbox" id="chkRoutes" />
-        </label>
-        <label class="switch-row">
+        <div class="filter-grid" id="filterGrid"></div>
+        <button type="button" id="kiboBrowse" class="filter-chip kibo-browse" aria-expanded="false" aria-controls="kiboPanel">
+          <span class="chip-left">
+            <img class="chip-icon" src="/assets/icon/kibo.png" alt="" />
+            <span class="chip-label">按物种显示奇波</span>
+          </span>
+          <span class="kibo-browse-right">
+            <span class="chip-count" id="kiboBrowseCount">未选</span>
+          </span>
+        </button>
+        <section id="kiboPanel" class="kibo-panel" aria-label="奇波物种图鉴" hidden>
+          <div class="kibo-tools">
+            <input id="kiboSearch" type="search" autocomplete="off" aria-label="搜奇波名" placeholder="搜奇波名，如布鲁达、幻蝶…" />
+            <button type="button" id="kiboClear" class="text-btn">清空</button>
+          </div>
+          <div id="kiboElements" class="kibo-elements" role="group" aria-label="按元素筛选"></div>
+          <div id="kiboCards" class="kibo-cards" role="group" aria-label="本区物种"></div>
+          <p id="kiboEmpty" hidden>本区没有匹配的奇波</p>
+        </section>
+        <button type="button" id="collectBrowse" class="filter-chip kibo-browse" aria-expanded="false" aria-controls="collectPanel">
+          <span class="chip-left">
+            <img class="chip-icon" src="/assets/icon/game/mapnode_picking.png" alt="" />
+            <span class="chip-label">按种类显示采集物</span>
+          </span>
+          <span class="kibo-browse-right">
+            <span class="chip-count" id="collectBrowseCount">未选</span>
+          </span>
+        </button>
+        <section id="collectPanel" class="kibo-panel" aria-label="采集物图鉴" hidden>
+          <div class="kibo-tools">
+            <input id="collectSearch" type="search" autocomplete="off" aria-label="搜采集物名" placeholder="搜采集物名，如金露花、星辉矿…" />
+            <button type="button" id="collectClear" class="text-btn">清空</button>
+          </div>
+          <div class="collect-mode-row" role="group" aria-label="采集物显示方式">
+            <span class="collect-mode-label">显示方式</span>
+            <div class="collect-mode-seg">
+              <button type="button" id="collectModePoints" data-mode="points" aria-pressed="true">单个点位</button>
+              <button type="button" id="collectModeZones" data-mode="zones" aria-pressed="false">密集片区</button>
+            </div>
+          </div>
+          <div id="collectCats" class="kibo-elements" role="group" aria-label="按分类筛选"></div>
+          <div id="collectCards" class="kibo-cards collect-cards" role="group" aria-label="本区采集物"></div>
+          <p id="collectEmpty" hidden>本区没有匹配的采集物</p>
+        </section>
+
+        <label class="rail-inline-switch">
           <span>隐藏已完成点位</span>
-          <input type="checkbox" id="chkHideDone" />
+          <input type="checkbox" class="ui-switch" id="chkHideDone" />
         </label>
-        <label class="switch-row">
-          <span>自动核销解谜与挑战（无反应 + ✓ 对勾识别）</span>
-          <input type="checkbox" id="chkAutoPuzzle" checked />
-        </label>
-        <label class="switch-row">
-          <span>脚下停步自动核销已空宝箱与乌咪（≤7.5m）</span>
-          <input type="checkbox" id="chkAutoChestWumi" checked />
-        </label>
-        <label class="switch-row">
-          <span>路过小地图无反应 → 自动核销星律</span>
-          <input type="checkbox" id="chkAutoAstra" />
-        </label>
-      </div>
-
       </section>
+
       <section class="gps-box" id="gpsPanel" role="tabpanel" aria-labelledby="tabRoutes" hidden>
         <div class="section-head">
-          <span>小地图 GPS 领航</span>
+          <span>当前领航与自建路线</span>
           <span id="gpsStatusText" class="gps-status-meta">未设路线</span>
         </div>
         <div class="gps-route-row">
-          <select id="gpsRouteSelect" class="gps-preset-select" aria-label="切换独立 GPS 路线">
+          <select id="gpsRouteSelect" class="gps-preset-select" aria-label="切换自建路线">
             <option value="">路线 1（空）</option>
           </select>
-          <button type="button" class="gps-mini-btn" id="btnGpsNew" title="归档当前路线并开启一条全新的独立路线">＋新线</button>
+          <button type="button" class="gps-mini-btn" id="btnGpsReverse" hidden disabled title="颠倒整条路线，从新的第 1 站领航">反向</button>
+          <button type="button" class="gps-mini-btn" id="btnGpsRename" hidden disabled title="修改当前路线的本地名称">改名</button>
+          <button type="button" class="gps-mini-btn" id="btnGpsNew" title="归档当前路线并开启一条全新的自建路线">＋新线</button>
         </div>
         <div class="gps-btn-row">
           <button type="button" class="gps-mini-btn primary" id="btnGpsDrawSide">画线</button>
-          <button type="button" class="gps-mini-btn" id="btnGpsSkip" disabled title="跳过当前 GPS 检查点">跳过本站</button>
-          <button type="button" class="gps-mini-btn" id="btnGpsRestart" disabled title="回到 #1 起点重新激活本条路线">重跑</button>
+          <button type="button" class="gps-mini-btn" id="btnGpsSkip" disabled title="跳过当前领航站点">跳过本站</button>
+          <button type="button" class="gps-mini-btn" id="btnGpsRestart" disabled title="回到第 1 站重跑本线">重跑</button>
           <button type="button" class="gps-mini-btn" id="btnGpsUndo" disabled>退一步</button>
-          <button type="button" class="gps-mini-btn" id="btnGpsClear" disabled>删本线</button>
+          <button type="button" class="gps-mini-btn danger-mini" id="btnGpsClear" disabled>删本线</button>
         </div>
-        <select id="gpsPresetSelect" class="gps-preset-select" aria-label="从内置扫图路线载入 GPS">
-          <option value="">载入内置扫图路线为独立 GPS…</option>
+        <div class="segment-grid" id="gpsRouteSegments" role="group" aria-label="从分段起点领航" hidden></div>
+        <select id="gpsPresetSelect" class="gps-preset-select" aria-label="从内置扫图路线载入自建路线">
+          <option value="">载入内置扫图路线…</option>
         </select>
         <div id="gpsPresetSegments" hidden>
           <div class="segment-heading">
@@ -132,21 +151,28 @@
           <div class="segment-grid" id="gpsSegmentGrid" role="group" aria-labelledby="gpsSegmentHint"></div>
         </div>
         <div class="gps-wp-list" id="gpsWaypointList">
-          <div class="feed-empty">游戏内按 F6 或点上方「画线」，跑完点「重跑」或「＋新线」独立开线</div>
+          <div class="feed-empty">游戏内按 F6 或点上方「画线」，跑完点「重跑」或「＋新线」开新路线</div>
         </div>
       </section>
 
       <section class="auto-box" aria-label="小地图与快捷键核销记录">
-        <div class="section-head">
-          <span>最近核销</span>
-          <span id="autoCountText" style="font-size: 12px; color: var(--accent-mint);">0 项</span>
+        <div class="auto-bar">
+          <button type="button" class="auto-toggle-btn" id="btnToggleAutoFeed" aria-expanded="false" aria-controls="autoFeed">
+            <span id="autoCountText" class="auto-count-pill">自动核销 0 项</span>
+            <span class="auto-caret">▴</span>
+          </button>
+          <button type="button" class="undo-btn compact" id="btnUndoAuto" disabled>撤销</button>
         </div>
-        <button type="button" class="undo-btn" id="btnUndoAuto" disabled>撤销最近一次核销</button>
-        <div class="auto-feed" id="autoFeed">
-          <div class="feed-empty">跑图路过已做奇波解谜（12~28m 无提醒）将自动划掉</div>
+        <div class="auto-feed" id="autoFeed" hidden>
+          <div class="feed-empty">跑图路过已做奇波解谜（12~28m 无提醒）将自动核销</div>
         </div>
       </section>
+
       <section id="workshopPane" role="tabpanel" aria-labelledby="tabWorkshop" hidden>
+        <div class="ws-top-head" id="wsTopHead">
+          <span class="ws-top-title" id="wsTopStaticTitle">社区路线分享</span>
+          <button type="button" class="ws-upload" id="openUpload" aria-controls="uploadForm">+ 上传路线</button>
+        </div>
         <div class="ws-search-row">
           <input type="search" id="wsSearch" placeholder="搜索路线标题、作者或关键词..." aria-label="搜索工坊路线" autocomplete="off" />
           <select id="wsSort" aria-label="工坊路线排序"><option value="popular">热门</option><option value="latest">最新</option></select>
@@ -164,6 +190,171 @@
         <p class="ws-footnote">按需联网 · 每日可上传 20 条，下载不限 · 已启用敏感词与外链拦截</p>
       </section>
     </aside>
+
+    <aside class="overlay-drawer" id="overlaySettingsDrawer" aria-label="悬浮层设置" hidden>
+      <header class="drawer-head">
+        <div>
+          <h2 class="drawer-title">悬浮层设置</h2>
+          <p class="drawer-sub">改动立即同步至游戏内悬浮层与桌面主控台</p>
+        </div>
+        <button type="button" class="drawer-close" id="btnCloseOverlayDrawer" aria-label="关闭悬浮层设置">×</button>
+      </header>
+
+      <label class="drawer-master">
+        <span class="drawer-row-txt">
+          <strong>悬浮层总开关</strong>
+          <small>一键暂停或恢复大地图与小地图叠加层</small>
+        </span>
+        <input type="checkbox" class="ui-switch large" id="overlay_enabled" />
+      </label>
+
+      <div class="drawer-body">
+        <div class="drawer-group">
+          <div class="drawer-group-title">地图显示</div>
+          <label class="drawer-row">
+            <span class="drawer-row-txt">
+              <span>大地图点位实时投影</span>
+              <small>按 M 开图时标出筛选点位</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="overlay_bigmap_enabled" />
+          </label>
+          <label class="drawer-row">
+            <span class="drawer-row-txt">
+              <span>小地图领航箭头</span>
+              <small>左上角小地图箭头实时引导下一站</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="overlay_minimap_gps_enabled" />
+          </label>
+          <label class="drawer-row">
+            <span class="drawer-row-txt">
+              <span>星图航道</span>
+              <small>小地图平行扫图参考虚线</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="minimap_lane_enabled" />
+          </label>
+          <div class="drawer-slider-row">
+            <span>航道透明度</span>
+            <input id="minimap_lane_opacity" type="range" min="0.15" max="1.00" step="0.01" />
+            <output id="laneOpacityOut" for="minimap_lane_opacity">75%</output>
+          </div>
+          <label class="drawer-row">
+            <span class="drawer-row-txt">
+              <span>内置扫图参考线</span>
+              <small>大地图与星图绘出内置参考路线</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="chkRoutes" />
+          </label>
+        </div>
+
+        <div class="drawer-group" data-module="free_follow_compass" hidden>
+          <div class="drawer-group-title">跟跑判定</div>
+          <div class="drawer-seg-wrap">
+            <div class="drawer-seg" id="gpsFollowSeg" role="group" aria-label="跟跑判定模式">
+              <button type="button" data-follow-mode="strict" class="active">精准</button>
+              <button type="button" data-follow-mode="relaxed">宽松</button>
+              <button type="button" data-follow-mode="free">自由</button>
+            </div>
+            <small id="gpsFollowHint" class="drawer-hint">精准踩点 · 10.5 m</small>
+            <select id="gps_follow_mode" class="sr-only-select" aria-label="跟跑判定下拉">
+              <option value="strict">精准踩点 · 10.5 m</option>
+              <option value="relaxed">宽松过站 · 32 m</option>
+              <option value="free">自由浏览 · 常驻整条参考线</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="drawer-group">
+          <div class="drawer-group-title">周身引导</div>
+          <label class="drawer-row">
+            <span class="drawer-row-txt">
+              <span>星弧罗盘</span>
+              <small>角色身旁的方向引导圆环</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="star_compass_enabled" />
+          </label>
+          <label class="drawer-slider-row" data-module="free_follow_compass" hidden>
+            <span>罗盘大小</span>
+            <input id="star_compass_radius_scale" type="range" min="0.70" max="1.45" step="0.01" data-number />
+            <output for="star_compass_radius_scale">100%</output>
+          </label>
+          <label class="drawer-slider-row" data-module="free_follow_compass" hidden>
+            <span>上下偏移</span>
+            <input id="star_compass_offset_y" type="range" min="-140" max="140" step="1" data-number />
+            <output for="star_compass_offset_y">0 px</output>
+          </label>
+          <label class="drawer-row">
+            <span class="drawer-row-txt">
+              <span>特殊奇波方向提示</span>
+              <small>定位稳定后显示奇波方位与距离</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="special_kibo_radar_enabled" />
+          </label>
+          <label class="drawer-row" data-module="free_follow_compass" hidden>
+            <span class="drawer-row-txt">
+              <span>特殊奇波居中提醒</span>
+              <small>首次发现时屏幕上方柔和提示</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="kibo_center_alert_enabled" />
+          </label>
+        </div>
+
+        <div class="drawer-group" id="drawerHelperGroup">
+          <div class="drawer-group-title">跑图辅助</div>
+          <label class="drawer-row" data-module="sweep_footprint" hidden>
+            <span class="drawer-row-txt">
+              <span>扫图足迹覆盖层</span>
+              <small>走过的区域在地图上自动涂色</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="sweep_footprint_enabled" />
+          </label>
+          <div class="drawer-inline-tools" data-module="sweep_footprint" hidden>
+            <select id="sweep_footprint_radius_m" data-number aria-label="扫图覆盖半径">
+              <option value="50">50 m</option><option value="100">100 m</option>
+            </select>
+            <span id="sweepStats" class="drawer-hint"></span>
+            <button type="button" class="text-btn" id="clearFootprint" title="清空当前账号本趟所有区域的足迹与回溯标">清空足迹</button>
+          </div>
+          <label class="drawer-row" data-module="quiet_hud" hidden>
+            <span class="drawer-row-txt">
+              <span>静默纯净</span>
+              <small>隐藏屏幕顶部边缘状态提示条</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="quiet_hud_enabled" />
+          </label>
+        </div>
+
+        <div class="drawer-group">
+          <div class="drawer-group-title">自动核销规则</div>
+          <label class="drawer-row">
+            <span class="drawer-row-txt">
+              <span>奇波解谜 / 挑战自动核销</span>
+              <small>完成后离开附近或识别 ✓ 对勾自动标记</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="chkAutoPuzzle" checked />
+          </label>
+          <label class="drawer-row">
+            <span class="drawer-row-txt">
+              <span>宝箱 / 乌咪停步核销</span>
+              <small>贴近驻足开启后自动标记（≤7.5m）</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="chkAutoChestWumi" checked />
+          </label>
+          <label class="drawer-row">
+            <span class="drawer-row-txt">
+              <span>星律路过自动核销</span>
+              <small>贴近路过小地图无反应即记为已收</small>
+            </span>
+            <input type="checkbox" class="ui-switch" id="chkAutoAstra" />
+          </label>
+        </div>
+      </div>
+    </aside>
+
+    <div class="telemetry-bar" id="telemetryBar">
+      <span id="telemetryArea">新芽山谷</span>
+      <span class="telemetry-sep">·</span>
+      <span id="telemetryCoord">Shift+点击图标秒标完成</span>
+    </div>
 
     <div class="ws-preview-bar" id="wsPreviewBar" aria-label="工坊路线预览" hidden>
       <strong id="wsPreviewTitle"></strong>
@@ -189,10 +380,10 @@
     </form>
     <div class="map-tools">
       <div class="top-bar">
-        <button type="button" class="pill-btn gps-pill" id="btnGpsDrawTop">GPS 画线领航</button>
+        <button type="button" class="pill-btn active" id="btnModeAtlas">星图全览</button>
+        <button type="button" class="pill-btn" id="btnModeOverlay">投影预览</button>
+        <button type="button" class="pill-btn gps-pill" id="btnGpsDrawTop">画线领航</button>
         <button type="button" class="pill-btn detect-toggle" aria-pressed="true" aria-controls="mapCanvas">探测范围</button>
-        <button type="button" class="pill-btn active" id="btnModeAtlas">高清星图全览</button>
-        <button type="button" class="pill-btn" id="btnModeOverlay">桌面投影预览</button>
         <button type="button" class="pill-btn" id="btnFocusPlayer">定位角色</button>
         <button type="button" class="pill-btn" id="btnFitMap">复位全图</button>
         <button type="button" class="pill-btn" id="btnGuideHelp" title="画线与领航用法引导" aria-label="画线与领航用法引导" aria-controls="gpsGuideBanner" aria-expanded="false">?</button>
@@ -204,6 +395,7 @@
         </div>
         <div class="map-notice draw-status" id="gpsDrawStatus" hidden>
           <span><strong>画线中：</strong>左键地图或图标加站 · 右键撤回上一点 · 画完直接切回游戏看小地图领航</span>
+          <button type="button" id="btnGpsBreak" hidden disabled title="下一站作为新分段起点，中间不连线">＋传送分段</button>
           <button type="button" id="btnFinishDraw">完成画线</button>
         </div>
       </div>
@@ -226,8 +418,31 @@
     </div>
 
     <div class="toast-stack" id="toastStack" role="status"></div>
+
+    <div class="web-update-backdrop" id="webUpdateBackdrop" hidden>
+      <div class="web-update-modal" id="webUpdateModal" role="dialog" aria-labelledby="webModalHeading">
+        <div class="wum-head">
+          <div>
+            <h2 id="webModalHeading">版本更新公告</h2>
+            <p id="webModalSub" class="wum-sub"></p>
+          </div>
+          <button type="button" class="drawer-close" id="btnCloseUpdateModal" aria-label="关闭窗口">×</button>
+        </div>
+        <pre class="wum-body" id="webModalBody"></pre>
+        <div class="wum-foot">
+          <span id="webCheckStatus" class="drawer-hint"></span>
+          <div class="wum-actions">
+            <button type="button" class="ws-secondary" id="btnManualCheckUpdate">检查新版本</button>
+            <button type="button" class="ws-secondary" id="btnDismissUpdateModal">稍后再说</button>
+            <a class="ws-primary wum-download" id="btnWebDownloadUpdate" href="#" target="_blank" rel="noopener noreferrer" hidden>前往下载新版 ↗</a>
+          </div>
+        </div>
+      </div>
+    </div>
   </main>
 
+  <script src="/static/modules/detect_radius.js?v=__ASSET_VER__"></script>
+  <script src="/static/modules/workshop_author.js?v=__ASSET_VER__"></script>
   <script src="/static/app.js?v=__ASSET_VER__"></script>
 </body>
 </html>

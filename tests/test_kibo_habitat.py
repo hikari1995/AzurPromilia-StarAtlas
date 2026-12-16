@@ -51,7 +51,7 @@ class HabitatDataTests(unittest.TestCase):
             self.assertEqual([(c["name"], c["count"]) for c in cards],
                              sorted(counts.items(), key=lambda item: (-item[1], item[0])))
             species.update((c["name"], c) for c in cards)
-        self.assertEqual((total, len(species)), (1176, 153))
+        self.assertEqual((total, len(species)), (1164, 153))
         records = json.loads((KIBO_PIXEL_DIR / "manifest.json").read_bytes())
         images = {c["pixel_file"] for c in species.values() if c["pixel_file"]}
         self.assertEqual(len(images), 149)
@@ -348,8 +348,8 @@ class HabitatOverlayTests(unittest.TestCase):
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         os.environ.setdefault("QT_QPA_FONTDIR", str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"))
-        from PyQt5.QtGui import QFontDatabase
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtGui import QFontDatabase
+        from PyQt6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
         for name in ("msyh.ttc", "msyhbd.ttc"):
             QFontDatabase.addApplicationFont(str(Path(os.environ["QT_QPA_FONTDIR"]) / name))
@@ -362,17 +362,17 @@ class HabitatOverlayTests(unittest.TestCase):
         self.db.update_filters(active_groups=["capturable_kibo"], selected_kibo_species=["布鲁达"], auto_check_update=False)
 
     def test_hub_selection_reset_and_layout(self):
-        from PyQt5.QtWidgets import QWidget
+        from PyQt6.QtWidgets import QWidget
         from ap_map_overlay.control_hub_window import ControlHubWindow
         hub = ControlHubWindow(self.db, self.engine, self.gps, tray_enabled=False)
         self.addCleanup(hub.close)
-        hub.resize(940, 580)
+        hub.resize(1000, 660)
         hub.show()
         hub.select_tab(1)
         self.db.update_filters(selected_kibo_species=["布鲁达", "浮云"])
         hub.refresh()
         self.app.processEvents()
-        self.assertEqual((hub.width(), hub.height()), (940, 580))
+        self.assertEqual((hub.width(), hub.height()), (1000, 660))
         self.assertEqual(hub.kibo_status.text(), "已选 2 种")
         self.assertTrue(hub.kibo_reset.isVisible() and hub.kibo_status.isVisible())
         self.assertNotIn("capturable_kibo", hub.groups)
@@ -387,17 +387,17 @@ class HabitatOverlayTests(unittest.TestCase):
         self.assertNotIn("capturable_kibo", self.db.active_groups)
 
     def test_d3d11_and_qt_frame_has_every_sprite_and_caption(self):
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtGui import QImage, QPainter
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QImage, QPainter
         from ap_map_overlay.d3d11_compositor import D3D11GpuEngine
         from ap_map_overlay.gpu_overlay_controller import D3D11FrameLockedOverlay, GpuSpriteBaker
         from ap_map_overlay.qt_overlay import MoonlightTransparentOverlay
         from ap_map_overlay.kibo_render import habitat_sprite
 
         def bgra(img):
-            img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            img = img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
             bits = img.constBits()
-            bits.setsize(img.byteCount())
+            bits.setsize(img.sizeInBytes())
             return np.frombuffer(bits, np.uint8).reshape(img.height(), img.width(), 4).copy()
 
         w, h = 1920, 1080
@@ -414,8 +414,8 @@ class HabitatOverlayTests(unittest.TestCase):
         qt = MoonlightTransparentOverlay(self.db, self.engine, register_hotkeys=False, enable_tray=False)
         self.addCleanup(qt.close)
         qt._timer.stop()
-        layer = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-        layer.fill(Qt.transparent)
+        layer = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        layer.fill(Qt.GlobalColor.transparent)
         painter = QPainter(layer)
         try:
             qt._paint_big_map_layer(painter, snap, w, h, 1)
@@ -442,7 +442,7 @@ class HabitatOverlayTests(unittest.TestCase):
         # The shadow below the feet deliberately dims on completion. The lettering keeps its opacity.
         ink_top = ay + radius + int(np.ceil(radius * .28)) + 1
         np.testing.assert_array_equal(bgra(completed)[ink_top:], bgra(image)[ink_top:])
-        source = QImage(str(KIBO_PIXEL_DIR / "500186.png")).scaled(2*radius, 2*radius, Qt.KeepAspectRatio, Qt.FastTransformation)
+        source = QImage(str(KIBO_PIXEL_DIR / "500186.png")).scaled(2*radius, 2*radius, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
         expected = bgra(source)
         mask = expected[:, :, 3] == 255
         self.assertGreater(mask.sum(), 100)
@@ -460,7 +460,7 @@ class HabitatOverlayTests(unittest.TestCase):
                 self.assertFalse(x < xx+ww and xx < x+width and y < yy+hh and yy < y+height)
         REVIEW.mkdir(parents=True, exist_ok=True)
         self.assertTrue(layer.save(str(REVIEW / "kibo-qt-layer.png")))
-        gpu_img = QImage(native.data, w, h, native.strides[0], QImage.Format_ARGB32_Premultiplied)
+        gpu_img = QImage(native.data, w, h, native.strides[0], QImage.Format.Format_ARGB32_Premultiplied)
         self.assertTrue(gpu_img.save(str(REVIEW / "kibo-d3d11-layer.png")))
         (REVIEW / "overlay-metrics.json").write_text(json.dumps(dict(adapter=gpu.adapter_name, scale=scale,
             habitats=len(points), sprites=len(gpu_stamps), nearest_opaque_texels_per_sprite=int(mask.sum()),
@@ -475,8 +475,8 @@ class HabitatOverlayTests(unittest.TestCase):
         self.assertAlmostEqual(waypoint.native_px, self.db.poi_by_id[hit["id"]].native_px)
 
     def test_same_mixed_habitat_before_and_after(self):
-        from PyQt5.QtCore import QRectF, Qt
-        from PyQt5.QtGui import QColor, QFont, QImage, QPainter
+        from PyQt6.QtCore import QRectF, Qt
+        from PyQt6.QtGui import QColor, QFont, QImage, QPainter
         from ap_map_overlay.d3d11_compositor import D3D11GpuEngine
         from ap_map_overlay.gpu_overlay_controller import D3D11FrameLockedOverlay, GpuSpriteBaker
 
@@ -497,7 +497,7 @@ class HabitatOverlayTests(unittest.TestCase):
         terrain = QImage(str(area.hd_d2_path))
         ratio = terrain.width() / area.projection.width
         source = QRectF(left*ratio, top*ratio, w*scale*ratio, h*scale*ratio)
-        comparison = QImage(2*w, h+header, QImage.Format_ARGB32_Premultiplied)
+        comparison = QImage(2*w, h+header, QImage.Format.Format_ARGB32_Premultiplied)
         comparison.fill(QColor("#11272b"))
         painter = QPainter(comparison)
         try:
@@ -508,17 +508,111 @@ class HabitatOverlayTests(unittest.TestCase):
                 key, = (k for k, rect in baker.atlas.entries.items() if rect[:4] == entry[:4])
                 self.assertEqual((key[0], key[2]), ("habitat", name))
                 frame = gpu.render_offscreen_bgra(w, h, False, rows)
-                image = QImage(frame.data, w, h, frame.strides[0], QImage.Format_ARGB32_Premultiplied)
+                image = QImage(frame.data, w, h, frame.strides[0], QImage.Format.Format_ARGB32_Premultiplied)
                 painter.drawImage(QRectF(i*w, header, w, h), terrain, source)
                 painter.drawImage(i*w, header, image)
                 painter.setFont(QFont("Microsoft YaHei UI", 12))
                 painter.setPen(QColor("#e9f7f2"))
                 heading = f"只看{name}  ·  {name}"
-                painter.drawText(QRectF(i*w+16, 0, w-32, header), Qt.AlignVCenter | Qt.AlignLeft, heading)
+                painter.drawText(QRectF(i*w+16, 0, w-32, header), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, heading)
         finally:
             painter.end()
         REVIEW.mkdir(parents=True, exist_ok=True)
         self.assertTrue(comparison.save(str(REVIEW / "kibo-mixed-before-after.png")))
+
+
+class CollectItemFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.save = self.temp / "progress.json"
+        self.db = MapDatabase(state_file=self.save)
+
+    def test_collect_icons_coverage_selection_persistence_and_v4_bundle_upgrade(self):
+        from PyQt6.QtWidgets import QApplication
+        from scripts.build_release import COLLECT_ICONS, collect_icon_files
+        from ap_map_overlay.kibo_render import habitat_sprite
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QApplication.instance() or QApplication([])
+
+        self.assertEqual(len(self.db._collect_items), 53)
+        self.assertTrue(all(info["icon_file"] for info in self.db._collect_items.values()))
+        self.assertEqual(len(collect_icon_files()), 54)  # 53 pngs + manifest.json
+        self.assertTrue(all((ROOT / p).is_file() for p in collect_icon_files()))
+
+        self.db.update_filters(active_groups=["collect"], selected_collect_items=[])
+        self.assertEqual(self.db.query_visible_pois(100000), [])
+
+        self.db.update_filters(selected_collect_items=["金露花", "星辉矿"])
+        self.assertIn("collect", self.db.active_groups)
+        visible = self.db.query_visible_pois(100000)
+        self.assertTrue(visible)
+        self.assertTrue(all(p["display_species"] in {"金露花", "星辉矿"} for p in visible))
+        self.assertTrue(all(p["icon_url"].startswith("/static/assets/collect_icons/") for p in visible))
+        self.assertTrue(all(p["species_filtered"] for p in visible))
+
+        # Sprite rendering for high-res collect icons
+        sample = next(p for p in visible if p["display_species"] == "金露花")
+        img, ax, ay = habitat_sprite(sample["icon_url"], sample["display_species"], 16, 12, "undone", False)
+        self.assertGreater(img.width(), 32)
+        self.assertGreater(img.height(), 32)
+
+        # Nearest hotkey & GPS snap respect selected_collect_items
+        other = next(p for p in self.db.pois_by_area[100000] if p.group_id == "collect" and p.name == "尘石")
+        self.assertIsNone(self.db.mark_nearest(other.area_id, other.world_x, other.world_z))
+        gps = GpsNavigator(self.db, self.temp / "gps.json")
+        wp = gps.add_waypoint_native(other.area_id, other.native_px, other.native_py, visible_only=True)
+        self.assertIsNone(wp.poi_id)
+
+        # Multi-profile isolation and legacy v4 bundle upgrade
+        second = self.db.create_profile("小号")
+        self.assertEqual(self.db.selected_collect_items, [])
+        self.db.switch_profile("default")
+        self.assertEqual(self.db.selected_collect_items, ["星辉矿", "金露花"])
+        bundle = self.db.export_profile_bundle(self.temp / "v4_compat.json")
+        doc = json.loads(bundle.read_bytes())
+        self.assertEqual(doc["version"], 6)
+        doc["version"] = 4
+        del doc["settings"]["selected_collect_items"]
+        bundle.write_text(json.dumps(doc), encoding="utf-8")
+        self.db.import_profile_bundle(bundle, False)
+        self.assertEqual(self.db.selected_collect_items, [])
+
+        # Missing icon validation
+        with patch("scripts.build_release.ROOT", self.temp):
+            folder = self.temp / COLLECT_ICONS
+            folder.mkdir(parents=True)
+            (folder / "manifest.json").write_text('{"金露花":{"file":"jinluhua.png","cat":"花卉"}}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "jinluhua.png"):
+                collect_icon_files()
+
+    def test_collect_zone_mode_clustering_sprite_and_persistence(self):
+        from PyQt6.QtWidgets import QApplication
+        from ap_map_overlay.kibo_render import build_collect_zones, collect_zone_sprite
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QApplication.instance() or QApplication([])
+
+        self.assertEqual(self.db.collect_display_mode, "points")
+        with self.assertRaises(ValueError):
+            self.db.update_filters(collect_display_mode="invalid")
+
+        self.db.update_filters(active_groups=["collect"], selected_collect_items=["金露花", "月麻"], collect_display_mode="zones")
+        self.assertEqual(self.db.collect_display_mode, "zones")
+        reloaded = MapDatabase(state_file=self.save)
+        self.assertEqual(reloaded.collect_display_mode, "zones")
+
+        pois = self.db.query_visible_pois(100000)
+        zones = build_collect_zones(pois, max_dist_m=60.0)
+        multi = [z for z in zones if z["count"] >= 3]
+        self.assertGreater(len(multi), 10)
+        self.assertEqual(sum(z["count"] for z in zones), len(pois))
+        biggest = max(multi, key=lambda z: z["count"])
+        img, ax, ay = collect_zone_sprite(
+            biggest["icon_url"], biggest["name"], biggest["count"], biggest["cat"], 56, 15, 12
+        )
+        self.assertGreater(img.width(), 100)
+        self.assertGreater(img.height(), 100)
 
 
 if __name__ == "__main__":

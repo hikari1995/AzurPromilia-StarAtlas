@@ -19,10 +19,10 @@ os.environ.setdefault("QT_QPA_FONTDIR", str(Path(os.environ["WINDIR"]) / "Fonts"
 import cv2
 import numpy as np
 from fastapi.testclient import TestClient
-from PyQt5.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
-from PyQt5.QtGui import QColor, QFont, QFontDatabase, QImage, QMouseEvent, QPainter
-from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QSlider, QStyle, QStyleOptionSlider
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QImage, QMouseEvent, QPainter
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QSlider, QStyle, QStyleOptionSlider
 
 from ap_map_overlay.control_hub_window import ControlHubWindow
 from ap_map_overlay.d3d11_compositor import D3D11GpuEngine
@@ -335,7 +335,7 @@ def save_comparison(base: QImage, layers: tuple[np.ndarray, ...], metrics: dict)
     if prior is not None and (prior.width(), prior.height()) != (panel_w, panel_h):
         raise ValueError("Pre-fix comparison crop must match the 2x HUD panel")
     sheet_w = panel_w * len(layers) + margin * 2 + gap * (len(layers) - 1)
-    sheet = QImage(sheet_w, top + panel_h + 73, QImage.Format_RGB32)
+    sheet = QImage(sheet_w, top + panel_h + 73, QImage.Format.Format_RGB32)
     sheet.fill(QColor("#0c151c"))
     p = QPainter(sheet)
 
@@ -356,7 +356,7 @@ def save_comparison(base: QImage, layers: tuple[np.ndarray, ...], metrics: dict)
         x = margin + i * (panel_w + gap)
         hud = base.copy()
         overlay = QImage(pixels.data, base.width(), base.height(), pixels.strides[0],
-                         QImage.Format_ARGB32_Premultiplied)
+                         QImage.Format.Format_ARGB32_Premultiplied)
         composite = QPainter(hud)
         composite.drawImage(0, 0, overlay)
         composite.end()
@@ -389,11 +389,11 @@ class LaneIntegrationTests(unittest.TestCase):
         hub = ControlHubWindow(db, engine, nav, web_port=0, tray_enabled=False)
         self.addCleanup(hub.close)
         hub.show()
-        hub.select_tab(0)
+        hub.select_tab(3)
         self.app.processEvents()
         key = "minimap_lane_enabled"
         switch = hub.switches[key]
-        self.assertEqual((hub.width(), hub.height(), switch.accessibleName()), (940, 580, "星图航道"))
+        self.assertEqual((hub.width(), hub.height(), switch.accessibleName()), (1000, 660, "星图航道"))
         self.assertTrue(switch.isVisible() and switch.isChecked())
         for x in (0, 200, 300):
             nav.add_waypoint_world(self.aid, x, 0)
@@ -408,7 +408,7 @@ class LaneIntegrationTests(unittest.TestCase):
             return nav.compute_minimap_overlay(self.aid, 60, 34, 1920, 1080)
 
         leave()
-        QTest.mouseClick(switch, Qt.LeftButton)
+        QTest.mouseClick(switch, Qt.MouseButton.LeftButton)
         self.assertFalse(json.loads(db.state_file.read_text(encoding="utf-8"))[key])
         off = overlay()
         self.assertEqual((off["lane_dashes"], off["minimap_upcoming"], off["lane_exit_marker"], off["lane_exit_rim"]),
@@ -516,9 +516,10 @@ class LaneIntegrationTests(unittest.TestCase):
         self.addCleanup(hub.close)
         client = self.enterContext(TestClient(create_web_app(db, engine, gps=self.nav)))
         hub.show()
+        hub.select_tab(3)
         slider = hub.findChild(QSlider, key)
         self.assertEqual((slider.accessibleName(), slider.minimum(), slider.maximum()), ("航道透明度", 15, 100))
-        for width, height in ((860, 540), (940, 580)):
+        for width, height in ((920, 600), (1000, 660)):
             hub.resize(width, height)
             self.app.processEvents()
             self.assertTrue(slider.isVisible())
@@ -531,18 +532,22 @@ class LaneIntegrationTests(unittest.TestCase):
 
         option = QStyleOptionSlider()
         slider.initStyleOption(option)
-        handle = slider.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, slider).center()
+        handle = slider.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, slider
+        ).center()
         with patch.object(db, "_write_progress", wraps=db._write_progress) as writes:
-            QTest.mousePress(slider, Qt.LeftButton, pos=handle)
+            QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=handle)
             for dx in (-10, -20, -30):
                 dest = handle + QPoint(dx, 0)
-                self.app.sendEvent(slider, QMouseEvent(QEvent.MouseMove, QPointF(dest), Qt.NoButton,
-                                                       Qt.LeftButton, Qt.NoModifier))
+                self.app.sendEvent(slider, QMouseEvent(
+                    QEvent.Type.MouseMove, QPointF(dest), QPointF(dest),
+                    Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                ))
                 self.assertEqual(db.minimap_lane_opacity, slider.value()/100)
             self.assertLess(slider.value(), 65)
             self.assertEqual(client.get("/api/filters").json()["filters"][key], slider.value()/100)
             self.assertEqual(hub.lane_opacity_value.text(), f"{slider.value()}%")
-            QTest.mouseRelease(slider, Qt.LeftButton, pos=dest)
+            QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=dest)
             writes.assert_not_called()
             self.assertEqual(json.loads(db.state_file.read_bytes())[key], .75)
             QTest.qWait(340)
@@ -574,7 +579,7 @@ class LaneIntegrationTests(unittest.TestCase):
         self.assertEqual(restored.minimap_lane_opacity, .39)
         file = restored.export_profile_bundle(self.tmp / "opacity.json")
         bundle = json.loads(file.read_bytes())
-        self.assertEqual((bundle["version"], bundle["settings"][key]), (4, .39))
+        self.assertEqual((bundle["version"], bundle["settings"][key]), (6, .39))
         bundle["settings"][key] = 12
         file.write_text(json.dumps(bundle), encoding="utf-8")
         restored.import_profile_bundle(file, False)

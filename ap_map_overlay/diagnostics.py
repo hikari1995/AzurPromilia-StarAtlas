@@ -15,6 +15,7 @@ from pathlib import Path
 import platform
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,85 @@ def redact(text):
 class PrivateFormatter(logging.Formatter):
     def format(self, record):
         return redact(super().format(record))
+
+
+_NATIVE_GETWINVER = getattr(sys, "getwindowsversion", None)
+
+
+def real_windows_build() -> int:
+    """Read the true kernel build via RtlGetVersion (immune to AppCompat / PCA version-lie shims)."""
+    if sys.platform == "win32":
+        class _OSVERSIONINFOW(ctypes.Structure):
+            _fields_ = [
+                ("dwOSVersionInfoSize", wintypes.DWORD),
+                ("dwMajorVersion", wintypes.DWORD),
+                ("dwMinorVersion", wintypes.DWORD),
+                ("dwBuildNumber", wintypes.DWORD),
+                ("dwPlatformId", wintypes.DWORD),
+                ("szCSDVersion", wintypes.WCHAR * 128),
+            ]
+
+        info = _OSVERSIONINFOW()
+        info.dwOSVersionInfoSize = ctypes.sizeof(info)
+        try:
+            ntdll = ctypes.WinDLL("ntdll")
+            ntdll.RtlGetVersion.argtypes = [ctypes.POINTER(_OSVERSIONINFOW)]
+            ntdll.RtlGetVersion.restype = ctypes.c_long
+            if ntdll.RtlGetVersion(ctypes.byref(info)) == 0 and info.dwBuildNumber > 0:
+                return int(info.dwBuildNumber)
+        except (OSError, AttributeError):
+            pass
+    parts = platform.version().split(".")
+    if len(parts) >= 3 and parts[2].isdigit():
+        return int(parts[2])
+    return reported_windows_build()
+
+
+def reported_windows_build() -> int:
+    if _NATIVE_GETWINVER is not None:
+        try:
+            return int(_NATIVE_GETWINVER().build)
+        except Exception:
+            return 0
+    return 0
+
+
+def _qt_runtime_version() -> str:
+    try:
+        from PyQt6.QtCore import QT_VERSION_STR
+        return str(QT_VERSION_STR)
+    except Exception:
+        return ""
+
+
+def _pe_file_version(path: str) -> str:
+    if sys.platform != "win32" or not path:
+        return ""
+    try:
+        ver = ctypes.WinDLL("version", use_last_error=True)
+        ver.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        ver.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        ver.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        ver.GetFileVersionInfoW.restype = wintypes.BOOL
+        ver.VerQueryValueW.argtypes = [
+            ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)
+        ]
+        ver.VerQueryValueW.restype = wintypes.BOOL
+        dummy = wintypes.DWORD(0)
+        size = ver.GetFileVersionInfoSizeW(path, ctypes.byref(dummy))
+        if not size:
+            return ""
+        raw = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(path, 0, size, raw):
+            return ""
+        ptr = ctypes.c_void_p()
+        length = wintypes.UINT(0)
+        if not ver.VerQueryValueW(raw, "\\", ctypes.byref(ptr), ctypes.byref(length)) or length.value < 16:
+            return ""
+        ms, ls = ctypes.c_uint32.from_address(ptr.value + 8).value, ctypes.c_uint32.from_address(ptr.value + 12).value
+        return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
+    except Exception:
+        return ""
 
 
 def displays():
@@ -128,14 +208,237 @@ class Diagnostics:
         self.native = (self.directory / "fatal_native.log").open("ab", buffering=0)
         faulthandler.enable(self.native, all_threads=True)
         sys.excepthook, threading.excepthook = self.on_exception, self.on_thread_exception
+        self._qt_handler_installed = False
+        self._qt_prev_handler = None
+        self._qt_msg_handler_ref = None
+        self._sigabrt_ucrt = None
+        self._sigabrt_prev = None
+        self._sigabrt_cb_ref = None
+        self._install_native_sigabrt_hook()
+
+    def _install_native_sigabrt_hook(self):
+        """Capture native x64 C++ stack frames and third-party DLL names before faulthandler on SIGABRT."""
+        if sys.platform != "win32":
+            return
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            k32.GetModuleHandleW.restype = wintypes.HMODULE
+            ucrt_handle = k32.GetModuleHandleW("ucrtbase.dll")
+            if not ucrt_handle:
+                return
+            ucrt = ctypes.CDLL("ucrtbase", handle=ucrt_handle)
+            dbg = ctypes.WinDLL("dbghelp", use_last_error=True)
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+
+            k32.RtlCaptureStackBackTrace.argtypes = [
+                wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)
+            ]
+            k32.RtlCaptureStackBackTrace.restype = wintypes.USHORT
+            k32.GetModuleHandleExW.argtypes = [wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.HMODULE)]
+            k32.GetModuleHandleExW.restype = wintypes.BOOL
+            k32.GetModuleFileNameW.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+            k32.GetModuleFileNameW.restype = wintypes.DWORD
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.GetLastError.restype = wintypes.DWORD
+            k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateProcess.restype = wintypes.BOOL
+            psapi.EnumProcessModules.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(wintypes.HMODULE), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+            ]
+            psapi.EnumProcessModules.restype = wintypes.BOOL
+
+            class _SymbolInfo(ctypes.Structure):
+                _fields_ = [
+                    ("SizeOfStruct", wintypes.ULONG), ("TypeIndex", wintypes.ULONG),
+                    ("Reserved", ctypes.c_uint64 * 2), ("Index", wintypes.ULONG),
+                    ("Size", wintypes.ULONG), ("ModBase", ctypes.c_uint64),
+                    ("Flags", wintypes.ULONG), ("Value", ctypes.c_uint64),
+                    ("Address", ctypes.c_uint64), ("Register", wintypes.ULONG),
+                    ("Scope", wintypes.ULONG), ("Tag", wintypes.ULONG),
+                    ("NameLen", wintypes.ULONG), ("MaxNameLen", wintypes.ULONG),
+                    ("Name", ctypes.c_char * 256),
+                ]
+
+            dbg.SymInitialize.argtypes = [wintypes.HANDLE, ctypes.c_char_p, wintypes.BOOL]
+            dbg.SymInitialize.restype = wintypes.BOOL
+            dbg.SymFromAddr.argtypes = [
+                wintypes.HANDLE, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(_SymbolInfo)
+            ]
+            dbg.SymFromAddr.restype = wintypes.BOOL
+
+            sig_handler_t = ctypes.CFUNCTYPE(None, ctypes.c_int)
+            ucrt.signal.argtypes = [ctypes.c_int, ctypes.c_void_p]
+            ucrt.signal.restype = ctypes.c_void_p
+
+            fd = self.native.fileno()
+            app_root = str(
+                Path(sys.executable).parent if getattr(sys, "frozen", False) else app_meta.resource_root()
+            ).lower()
+            win_dir = os.environ.get("WINDIR", r"C:\Windows").lower()
+            prev_holder = [None]
+            reentered = [False]
+
+            @sig_handler_t
+            def _on_sigabrt(sig):
+                if not reentered[0]:
+                    reentered[0] = True
+                    try:
+                        last_err = k32.GetLastError()
+                        proc = k32.GetCurrentProcess()
+                        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                        lines = [f"{stamp} === NATIVE SIGABRT BACKTRACE (last_error={last_err}) ==="]
+                        try:
+                            dbg.SymInitialize(proc, None, True)
+                        except Exception:
+                            pass
+                        frames = (ctypes.c_void_p * 62)()
+                        count = k32.RtlCaptureStackBackTrace(0, 62, frames, None)
+                        buf = ctypes.create_unicode_buffer(512)
+                        sym = _SymbolInfo()
+                        sym.SizeOfStruct = 88
+                        sym.MaxNameLen = 255
+                        disp = ctypes.c_uint64(0)
+                        for idx in range(count):
+                            addr = frames[idx]
+                            if not addr:
+                                continue
+                            mod = wintypes.HMODULE()
+                            mod_name = "<unknown>"
+                            rva = addr
+                            if k32.GetModuleHandleExW(0x00000004 | 0x00000002, ctypes.c_void_p(addr), ctypes.byref(mod)):
+                                if k32.GetModuleFileNameW(mod, buf, 512):
+                                    mod_name = os.path.basename(buf.value)
+                                rva = addr - mod.value
+                            sym_str = ""
+                            if dbg.SymFromAddr(proc, ctypes.c_uint64(addr), ctypes.byref(disp), ctypes.byref(sym)):
+                                sym_str = f" {sym.Name.decode('ascii', 'replace')}+0x{disp.value:x}"
+                            lines.append(f"  #{idx:02d} {mod_name}+0x{rva:x}{sym_str}")
+
+                        mods = (wintypes.HMODULE * 512)()
+                        needed = wintypes.DWORD(0)
+                        gfx_tokens = ("igd", "nvoglv", "nvwgf2", "amdxn", "aticfx", "d3d9on12", "d3d12core", "d3d9.dll")
+                        driver_tokens = ("d3d9on12", "igd", "nvoglv", "nvwgf2", "amdxn", "aticfx")
+                        stack_blob = "\n".join(lines).lower()
+                        driver_abort = any(tok in stack_blob for tok in driver_tokens)
+                        if psapi.EnumProcessModules(proc, mods, ctypes.sizeof(mods), ctypes.byref(needed)):
+                            total = min(512, needed.value // ctypes.sizeof(wintypes.HMODULE))
+                            ext_mods = []
+                            gfx_mods = []
+                            for j in range(total):
+                                if k32.GetModuleFileNameW(mods[j], buf, 512):
+                                    full = buf.value
+                                    low = full.lower()
+                                    base = os.path.basename(full)
+                                    base_low = base.lower()
+                                    if not low.startswith(win_dir) and not low.startswith(app_root):
+                                        ext_mods.append(base)
+                                    if any(tok in base_low for tok in gfx_tokens):
+                                        ver_str = _pe_file_version(full)
+                                        gfx_mods.append(f"{base} ({ver_str or 'unknown'}) [{full}]")
+                            unique_ext = sorted(set(ext_mods))
+                            lines.append(f"=== EXTERNAL MODULES ({len(unique_ext)}) ===")
+                            lines.append("  " + (", ".join(unique_ext) if unique_ext else "(none)"))
+                            if gfx_mods:
+                                lines.append(f"=== GRAPHICS DRIVERS ({len(gfx_mods)}) ===")
+                                for entry in sorted(set(gfx_mods)):
+                                    lines.append(f"  {entry}")
+                        if driver_abort:
+                            lines.append("Fatal Python error: Aborted (graphics driver abort; terminating process)")
+                        payload = redact("\n".join(lines) + "\n").encode("utf-8", errors="replace")
+                        os.write(fd, payload)
+                        if driver_abort:
+                            try:
+                                faulthandler.dump_traceback(file=fd, all_threads=True)
+                            except Exception:
+                                pass
+                        try:
+                            os.fsync(fd)
+                        except OSError:
+                            pass
+                        if driver_abort:
+                            k32.TerminateProcess(proc, 134)
+                    except BaseException:
+                        pass
+                prev = prev_holder[0]
+                if prev and prev > 16:
+                    sig_handler_t(prev)(sig)
+
+            prev = ucrt.signal(signal.SIGABRT, ctypes.cast(_on_sigabrt, ctypes.c_void_p))
+            prev_holder[0] = prev
+            self._sigabrt_ucrt = ucrt
+            self._sigabrt_prev = prev
+            self._sigabrt_cb_ref = _on_sigabrt
+        except Exception:
+            pass
+
+    def write_native_note(self, text: str):
+        """Synchronously append a redacted line to fatal_native.log and fsync it."""
+        try:
+            if self.native.closed:
+                return
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            line = f"{stamp} {redact(str(text)).strip()}\n".encode("utf-8", errors="replace")
+            self.native.write(line)
+            self.native.flush()
+            try:
+                os.fsync(self.native.fileno())
+            except OSError:
+                pass
+        except Exception:
+            pass
+
+    def _handle_qt_message(self, mode, context, message):
+        try:
+            from PyQt6.QtCore import QtMsgType
+            category = getattr(context, "category", None) if context is not None else None
+            prefix = f"[{category}] " if category and category != "default" else ""
+            text = redact(f"{prefix}{message or ''}").strip()
+            if not text:
+                return
+            if mode == QtMsgType.QtFatalMsg:
+                self.write_native_note(f"[QtFatal] {text}")
+                log.critical("Qt 致命错误: %s", text)
+            elif mode == QtMsgType.QtCriticalMsg:
+                self.write_native_note(f"[QtCritical] {text}")
+                log.error("Qt 严重错误: %s", text)
+            elif mode == QtMsgType.QtWarningMsg:
+                log.warning("Qt 警告: %s", text)
+            elif mode in (QtMsgType.QtInfoMsg, QtMsgType.QtDebugMsg) and self.verbose:
+                log.debug("Qt 调试: %s", text)
+        except BaseException:
+            pass
+
+    def install_qt_handler(self):
+        """Capture Qt warning/critical/fatal messages before QApplication initializes."""
+        if self._qt_handler_installed:
+            return True
+        try:
+            from PyQt6.QtCore import qInstallMessageHandler
+        except Exception:
+            return False
+
+        def _handler(mode, context, message):
+            self._handle_qt_message(mode, context, message)
+
+        self._qt_msg_handler_ref = _handler
+        self._qt_prev_handler = qInstallMessageHandler(_handler)
+        self._qt_handler_installed = True
+        return True
 
     def summary(self):
         screens = displays()
         with self.state_lock:
             bound, rect = self.window
-            return dict(version=app_meta.APP_VERSION, engine_version=app_meta.ENGINE_VERSION,
+            return dict(version=app_meta.APP_VERSION, build_tag=app_meta.BUILD_TAG,
+                        engine_version=app_meta.ENGINE_VERSION,
+                        qt_version=_qt_runtime_version(),
                         run_mode="打包 EXE" if getattr(sys, "frozen", False) else "源码",
-                        windows_version=platform.version(), monitor_count=len(screens), monitors=screens,
+                        windows_version=platform.version(),
+                        real_windows_build=real_windows_build(),
+                        reported_windows_build=reported_windows_build(),
+                        compat_layer=os.environ.get("__COMPAT_LAYER", ""),
+                        monitor_count=len(screens), monitors=screens,
                         listen_port=self.port, window_bound=bound, client_rect=rect,
                         features=dict(self.features), active_layers=list(self.layers),
                         verbose_effective=self.verbose, attach_crops=self.attach_crops)
@@ -303,6 +606,23 @@ class Diagnostics:
                 tmp.unlink(missing_ok=True)
 
     def close(self):
+        if self._sigabrt_ucrt is not None:
+            try:
+                self._sigabrt_ucrt.signal(signal.SIGABRT, self._sigabrt_prev)
+            except Exception:
+                pass
+            self._sigabrt_ucrt = None
+            self._sigabrt_prev = None
+            self._sigabrt_cb_ref = None
+        if self._qt_handler_installed:
+            try:
+                from PyQt6.QtCore import qInstallMessageHandler
+                qInstallMessageHandler(self._qt_prev_handler)
+            except Exception:
+                pass
+            self._qt_handler_installed = False
+            self._qt_prev_handler = None
+            self._qt_msg_handler_ref = None
         sys.excepthook, threading.excepthook = self.system_hook, self.thread_hook
         faulthandler.disable()
         self.native.close()

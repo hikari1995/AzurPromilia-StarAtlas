@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-from dataclasses import replace
 import logging
 import math
 from pathlib import Path
@@ -23,8 +22,8 @@ import win32api
 import win32con
 import win32gui
 
-from PyQt5.QtCore import QCoreApplication, QPointF, QRectF, Qt, QTimer
-from PyQt5.QtGui import (
+from PyQt6.QtCore import QCoreApplication, QPointF, QRectF, Qt, QTimer
+from PyQt6.QtGui import (
     QBrush,
     QColor,
     QFont,
@@ -60,9 +59,13 @@ from .d3d11_compositor import (
 )
 from .app_meta import OVERLAY_TITLE
 from .database import FILTER_GROUPS, GROUP_META, MapDatabase, RAW_APBM_DIR
+from .feature_modules import is_enabled
 from .gps_router import GpsNavigator
 from .hotkeys import ForegroundHotkeys, run_hotkey
-from .kibo_render import habitat_sprite, place_habitat
+from .kibo_render import build_collect_zones, collect_zone_sprite, habitat_sprite, place_habitat
+from .modules.quiet_hud import should_hide_passive_hud
+from .modules import sweep_footprint
+from .modules import free_follow_compass as follow
 from .raw_input_atw import WM_INPUT
 from .star_compass import StarCompassState
 from .star_compass_render import COMPASS_FRAME_S, _StarCompassSmoother, compass_sprites
@@ -95,8 +98,17 @@ WNDPROC_TYPE = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT
 log = logging.getLogger(__name__)
 
 
+_NATIVE_GETWINVER = getattr(sys, "getwindowsversion", None)
+
+
+def real_windows_build() -> int:
+    return diagnostics.real_windows_build()
+
+
 def is_win11_or_newer() -> bool:
-    return sys.getwindowsversion().build >= 22000
+    if _NATIVE_GETWINVER is not None and sys.getwindowsversion is not _NATIVE_GETWINVER:
+        return int(sys.getwindowsversion().build) >= 22000
+    return real_windows_build() >= 22000
 
 
 class WNDCLASSEXW(ctypes.Structure):
@@ -192,11 +204,11 @@ class GpuSpriteBaker:
         w_px = half_w * 2
         h_px = top_h + bot_h
 
-        img = QImage(w_px, h_px, QImage.Format_ARGB32_Premultiplied)
+        img = QImage(w_px, h_px, QImage.Format.Format_ARGB32_Premultiplied)
         img.fill(0)
         sp = QPainter(img)
-        sp.setRenderHint(QPainter.Antialiasing, True)
-        sp.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        sp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         cx = float(half_w)
         cy = float(top_h)
@@ -210,12 +222,12 @@ class GpuSpriteBaker:
         grad.setColorAt(0.0, QColor(5, 10, 15, 130 if not is_done else 75))
         grad.setColorAt(0.68, QColor(5, 10, 15, 52 if not is_done else 25))
         grad.setColorAt(1.0, QColor(5, 10, 15, 0))
-        sp.setPen(Qt.NoPen)
+        sp.setPen(Qt.PenStyle.NoPen)
         sp.setBrush(QBrush(grad))
         sp.drawEllipse(QPointF(cx, cy + rf * 0.22), rf * 1.24, rf * 1.18)
 
         if is_ver_undone:
-            sp.setBrush(Qt.NoBrush)
+            sp.setBrush(Qt.BrushStyle.NoBrush)
             sp.setPen(QPen(QColor(245, 198, 98, 230), 1.8))
             sp.drawEllipse(QPointF(cx, cy), rf + 4.2, rf + 4.2)
             sp.setPen(QPen(QColor(245, 198, 98, 95), 1.0))
@@ -247,7 +259,7 @@ class GpuSpriteBaker:
                 fr = rf * 1.18
                 sp.drawImage(QRectF(cx - fr, cy - fr, fr * 2.0, fr * 2.0), frame_im)
             if is_hov:
-                sp.setBrush(Qt.NoBrush)
+                sp.setBrush(Qt.BrushStyle.NoBrush)
                 sp.setPen(QPen(QColor(255, 224, 150, 220), 1.8))
                 sp.drawEllipse(QPointF(cx, cy), rf * 1.10, rf * 1.10)
 
@@ -267,20 +279,20 @@ class GpuSpriteBaker:
                     QPointF(cx + rf * 0.30, cy + rf * 0.84),
                     QPointF(cx, cy + rf + pin_drop),
                 ])
-                sp.setPen(Qt.NoPen)
+                sp.setPen(Qt.PenStyle.NoPen)
                 sp.setBrush(QBrush(QColor(22, 30, 38, 240)))
                 sp.drawPolygon(tip)
 
             box_im = self._get_icon_image("game/mapnode_box.png") or self._get_icon_image(icon_rel)
             if tier == "gold" and not is_done:
-                sp.setBrush(Qt.NoBrush)
+                sp.setBrush(Qt.BrushStyle.NoBrush)
                 sp.setPen(QPen(QColor(240, 195, 98, 95), 2.8))
                 sp.drawEllipse(QPointF(cx, cy), rf + 1.8, rf + 1.8)
 
             if box_im is not None:
                 br = rf * 1.06
                 sp.drawImage(QRectF(cx - br, cy - br, br * 2.0, br * 2.0), box_im)
-                sp.setBrush(Qt.NoBrush)
+                sp.setBrush(Qt.BrushStyle.NoBrush)
                 sp.setPen(QPen(ring_col, 2.0 if tier in ("gold", "silver") else 1.35))
                 sp.drawEllipse(QPointF(cx, cy), rf * 0.95, rf * 0.95)
             else:
@@ -302,7 +314,7 @@ class GpuSpriteBaker:
                     QPointF(cx + rf * 0.32, cy + rf * 0.82),
                     QPointF(cx, cy + rf + pin_drop),
                 ])
-                sp.setPen(Qt.NoPen)
+                sp.setPen(Qt.PenStyle.NoPen)
                 sp.setBrush(QBrush(QColor(20, 29, 38, 238)))
                 sp.drawPolygon(tip)
 
@@ -312,7 +324,7 @@ class GpuSpriteBaker:
 
             rc = QColor(ring_col)
             rc.setAlpha(235 if (is_hov or is_ver_undone) else 195)
-            sp.setBrush(Qt.NoBrush)
+            sp.setBrush(Qt.BrushStyle.NoBrush)
             sp.setPen(QPen(rc, 1.65 if not is_hov else 2.1))
             sp.drawEllipse(QPointF(cx, cy), rf - 0.5, rf - 0.5)
 
@@ -321,7 +333,7 @@ class GpuSpriteBaker:
                 ir = rf * 0.76
                 sp.drawImage(QRectF(cx - ir, cy - ir, ir * 2.0, ir * 2.0), im)
             else:
-                sp.setPen(Qt.NoPen)
+                sp.setPen(Qt.PenStyle.NoPen)
                 sp.setBrush(QBrush(rc))
                 sp.drawEllipse(QPointF(cx, cy), rf * 0.38, rf * 0.38)
 
@@ -336,8 +348,8 @@ class GpuSpriteBaker:
             chk.moveTo(bx - br * 0.45, by + br * 0.02)
             chk.lineTo(bx - br * 0.10, by + br * 0.38)
             chk.lineTo(bx + br * 0.48, by - br * 0.34)
-            sp.setBrush(Qt.NoBrush)
-            sp.setPen(QPen(QColor(245, 255, 250, 250), max(1.3, br * 0.32), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            sp.setBrush(Qt.BrushStyle.NoBrush)
+            sp.setPen(QPen(QColor(245, 255, 250, 250), max(1.3, br * 0.32), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             sp.drawPath(chk)
 
         sp.end()
@@ -357,10 +369,10 @@ class GpuSpriteBaker:
         rf = float(r_int) * 1.12
         half = int(math.ceil(rf + 6))
         sz = half * 2
-        img = QImage(sz, sz, QImage.Format_ARGB32_Premultiplied)
+        img = QImage(sz, sz, QImage.Format.Format_ARGB32_Premultiplied)
         img.fill(0)
         sp = QPainter(img)
-        sp.setRenderHint(QPainter.Antialiasing, True)
+        sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         c_center = float(half)
         grp_col = QColor(GROUP_META.get(group_id, {}).get("color", "#5EC2F2"))
@@ -368,7 +380,7 @@ class GpuSpriteBaker:
         grad = QRadialGradient(QPointF(c_center, c_center + 2.0), rf * 1.22)
         grad.setColorAt(0.0, QColor(5, 10, 15, 140))
         grad.setColorAt(1.0, QColor(5, 10, 15, 0))
-        sp.setPen(Qt.NoPen)
+        sp.setPen(Qt.PenStyle.NoPen)
         sp.setBrush(QBrush(grad))
         sp.drawEllipse(QPointF(c_center, c_center + 2.0), rf * 1.2, rf * 1.2)
 
@@ -378,10 +390,10 @@ class GpuSpriteBaker:
 
         font = QFont("Microsoft YaHei UI")
         font.setPixelSize(max(9, int(round(rf * 0.88))))
-        font.setWeight(QFont.DemiBold)
+        font.setWeight(QFont.Weight.DemiBold)
         sp.setFont(font)
         sp.setPen(QColor(238, 245, 252, 245))
-        sp.drawText(QRectF(0, 0, sz, sz), Qt.AlignCenter, f"×{cap_cnt}")
+        sp.drawText(QRectF(0, 0, sz, sz), Qt.AlignmentFlag.AlignCenter, f"×{cap_cnt}")
         sp.end()
 
         u0, v0, u1, v1, uw, uh = self.atlas.ensure_qimage(key, img)
@@ -398,7 +410,7 @@ class GpuSpriteBaker:
 
         font = QFont("Microsoft YaHei UI")
         font.setPixelSize(font_px)
-        font.setWeight(QFont.DemiBold)
+        font.setWeight(QFont.Weight.DemiBold)
         fm = QFontMetricsF(font)
         tw = math.ceil(fm.horizontalAdvance(text))
         th = math.ceil(fm.height())
@@ -419,11 +431,11 @@ class GpuSpriteBaker:
             pad_x, pad_y = (6, 2) if style_kind == "gps_rim" else (8, 4)
             w_px = tw + pad_x * 2 + 4
             h_px = th + pad_y * 2 + 4
-            img = QImage(w_px, h_px, QImage.Format_ARGB32_Premultiplied)
+            img = QImage(w_px, h_px, QImage.Format.Format_ARGB32_Premultiplied)
             img.fill(0)
             lp = QPainter(img)
-            lp.setRenderHint(QPainter.Antialiasing, True)
-            lp.setRenderHint(QPainter.TextAntialiasing, True)
+            lp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            lp.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             lp.setFont(font)
             box = QRectF(1.5, 1.5, w_px - 3.0, h_px - 3.0)
             bd_col = QColor(74, 242, 194, 155) if style_kind in ("gps_active", "gps_rim") else QColor(240, 198, 108, 130)
@@ -431,31 +443,31 @@ class GpuSpriteBaker:
             lp.setBrush(QBrush(QColor(10, 18, 25, 224)))
             lp.drawRoundedRect(box, 6.0, 6.0)
             lp.setPen(fg)
-            lp.drawText(box, Qt.AlignCenter, text)
+            lp.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
             lp.end()
         else:
             pad = 5
             w_px = tw + pad * 2
             h_px = th + pad * 2
-            img = QImage(w_px, h_px, QImage.Format_ARGB32_Premultiplied)
+            img = QImage(w_px, h_px, QImage.Format.Format_ARGB32_Premultiplied)
             img.fill(0)
             lp = QPainter(img)
-            lp.setRenderHint(QPainter.Antialiasing, True)
-            lp.setRenderHint(QPainter.TextAntialiasing, True)
+            lp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            lp.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             lp.setFont(font)
             base_rc = QRectF(pad, pad, tw, th)
 
             lp.setPen(QColor(5, 10, 15, 115))
             for ox, oy in ((-1.7, 0.0), (1.7, 0.0), (0.0, -1.7), (0.0, 1.7)):
-                lp.drawText(base_rc.translated(ox, oy + 0.6), Qt.AlignCenter, text)
+                lp.drawText(base_rc.translated(ox, oy + 0.6), Qt.AlignmentFlag.AlignCenter, text)
             lp.setPen(QColor(6, 11, 16, 228))
             for ox, oy in (
                 (-1.1, 0.0), (1.1, 0.0), (0.0, -1.1), (0.0, 1.1),
                 (-0.85, -0.85), (0.85, -0.85), (-0.85, 0.85), (0.85, 0.85),
             ):
-                lp.drawText(base_rc.translated(ox, oy), Qt.AlignCenter, text)
+                lp.drawText(base_rc.translated(ox, oy), Qt.AlignmentFlag.AlignCenter, text)
             lp.setPen(fg)
-            lp.drawText(base_rc, Qt.AlignCenter, text)
+            lp.drawText(base_rc, Qt.AlignmentFlag.AlignCenter, text)
             lp.end()
 
         entry = self.atlas.ensure_qimage(key, img)
@@ -477,21 +489,21 @@ class GpuSpriteBaker:
         half = int(math.ceil(rf + 8))
         sz = half * 2
         c = float(half)
-        img = QImage(sz, sz, QImage.Format_ARGB32_Premultiplied)
+        img = QImage(sz, sz, QImage.Format.Format_ARGB32_Premultiplied)
         img.fill(0)
         p = QPainter(img)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setBrush(Qt.NoBrush)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor(8, 15, 22, 210), 3.2))
         p.drawEllipse(QPointF(c, c), rf, rf)
         p.setPen(QPen(QColor(82, 245, 198, 245), 1.7))
         p.drawEllipse(QPointF(c, c), rf, rf)
         for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
-            p.setPen(QPen(QColor(8, 15, 22, 210), 2.6, Qt.SolidLine, Qt.RoundCap))
+            p.setPen(QPen(QColor(8, 15, 22, 210), 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(c + dx * (rf - 3.5), c + dy * (rf - 3.5)), QPointF(c + dx * (rf + 4.5), c + dy * (rf + 4.5)))
-            p.setPen(QPen(QColor(245, 198, 98, 240), 1.4, Qt.SolidLine, Qt.RoundCap))
+            p.setPen(QPen(QColor(245, 198, 98, 240), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(c + dx * (rf - 3.5), c + dy * (rf - 3.5)), QPointF(c + dx * (rf + 4.5), c + dy * (rf + 4.5)))
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(QColor(82, 245, 198, 250)))
         p.drawEllipse(QPointF(c, c), 2.1, 2.1)
         p.end()
@@ -503,36 +515,36 @@ class GpuSpriteBaker:
         if key in self.atlas.entries:
             return self.atlas.entries[key]
         half = math.ceil(radius * 1.3) + 1 if kind == "lane_exit_marker" else radius + 2
-        img = QImage(half * 2, half * 2, QImage.Format_ARGB32_Premultiplied)
-        img.fill(Qt.transparent)
+        img = QImage(half * 2, half * 2, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
         p = QPainter(img)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setRenderHint(QPainter.TextAntialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         center = QPointF(half, half)
         if kind == "lane_exit_marker":
             halo = QRadialGradient(center, radius * 1.3)
             halo.setColorAt(0.62, QColor(255, 177, 61, 110))
             halo.setColorAt(1.0, QColor(255, 177, 61, 0))
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(halo))
             p.drawEllipse(center, halo.radius(), halo.radius())
             p.setPen(QPen(QColor(255, 209, 102, 250), max(1.2, radius * 0.18)))
             p.setBrush(QColor(55, 33, 15, 215))
             p.drawEllipse(center, radius * 0.9, radius * 0.9)
             p.setPen(QPen(QColor(245, 185, 88, 225), max(0.85, radius * 0.11)))
-            p.setBrush(Qt.NoBrush)
+            p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(center, radius * 0.55, radius * 0.55)
             tip = radius * 0.39
             diamond = QPolygonF([QPointF(half, half - tip), QPointF(half + tip, half),
                                  QPointF(half, half + tip), QPointF(half - tip, half)])
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 247, 212))
             p.drawPolygon(diamond)
         elif kind == "lane_exit_rim":
             p.setPen(QPen(QColor(61, 35, 14, 235), max(1.0, radius * 0.28)))
             p.setBrush(QColor(255, 209, 102, 250))
             p.drawEllipse(center, radius * 0.85, radius * 0.85)
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 247, 212))
             p.drawEllipse(center, radius * 0.35, radius * 0.35)
         else:
@@ -542,12 +554,12 @@ class GpuSpriteBaker:
             p.setBrush(QColor(35, 66, 69, 61) if ghost else QColor(21, 62, 83, 143))
             p.drawEllipse(center, radius, radius)
             font = QFont("Microsoft YaHei UI")
-            font.setWeight(QFont.DemiBold)
+            font.setWeight(QFont.Weight.DemiBold)
             digits = str(number)
             font.setPixelSize(max(6, round(min(1.24, 2.65 / len(digits)) * radius)))
             p.setFont(font)
             p.setPen(QColor(215, 239, 233, 183) if ghost else QColor(220, 246, 255, 231))
-            p.drawText(QRectF(img.rect()), Qt.AlignCenter, digits)
+            p.drawText(QRectF(img.rect()), Qt.AlignmentFlag.AlignCenter, digits)
         p.end()
         return self.atlas.ensure_qimage(key, img)
 
@@ -568,11 +580,11 @@ class GpuSpriteBaker:
         sz = half * 2
         c = float(half)
 
-        img = QImage(sz, sz, QImage.Format_ARGB32_Premultiplied)
+        img = QImage(sz, sz, QImage.Format.Format_ARGB32_Premultiplied)
         img.fill(0)
         p = QPainter(img)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setRenderHint(QPainter.TextAntialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
         if state == "done":
             p.setOpacity(0.55)
@@ -583,42 +595,42 @@ class GpuSpriteBaker:
             chk.moveTo(c - rf * 0.34, c + rf * 0.02)
             chk.lineTo(c - rf * 0.08, c + rf * 0.28)
             chk.lineTo(c + rf * 0.36, c - rf * 0.26)
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor(108, 247, 210, 240), max(1.4, rf * 0.22), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(108, 247, 210, 240), max(1.4, rf * 0.22), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             p.drawPath(chk)
         elif state == "minimap_target":
             # Crisp radar bullseye ring inside top-left Overworld minimap
             grad = QRadialGradient(QPointF(c, c), rf * 1.45)
             grad.setColorAt(0.0, QColor(74, 242, 194, 95))
             grad.setColorAt(1.0, QColor(74, 242, 194, 0))
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(grad))
             p.drawEllipse(QPointF(c, c), rf * 1.45, rf * 1.45)
 
             p.setBrush(QBrush(QColor(10, 20, 26, 228)))
             p.setPen(QPen(QColor(82, 245, 198, 250), 2.0))
             p.drawEllipse(QPointF(c, c), rf, rf)
-            p.setBrush(Qt.NoBrush)
+            p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(245, 198, 98, 215), 1.15))
             p.drawEllipse(QPointF(c, c), rf + 2.6, rf + 2.6)
 
             font = QFont("Microsoft YaHei UI")
             font.setPixelSize(max(8, int(round(rf * 1.05))))
-            font.setWeight(QFont.Bold)
+            font.setWeight(QFont.Weight.Bold)
             p.setFont(font)
             p.setPen(QColor(245, 255, 252, 252))
-            p.drawText(QRectF(0, 0, sz, sz), Qt.AlignCenter, str(cap_idx))
+            p.drawText(QRectF(0, 0, sz, sz), Qt.AlignmentFlag.AlignCenter, str(cap_idx))
         else:
             is_act = state == "active"
             grad = QRadialGradient(QPointF(c, c + 1.5), rf * 1.42)
             grad.setColorAt(0.0, QColor(60, 224, 176, 115) if is_act else QColor(5, 10, 15, 135))
             grad.setColorAt(1.0, QColor(5, 10, 15, 0))
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(grad))
             p.drawEllipse(QPointF(c, c + 1.5), rf * 1.42, rf * 1.42)
 
             if is_act:
-                p.setBrush(Qt.NoBrush)
+                p.setBrush(Qt.BrushStyle.NoBrush)
                 p.setPen(QPen(QColor(245, 198, 98, 225), 1.7))
                 p.drawEllipse(QPointF(c, c), rf + 3.4, rf + 3.4)
 
@@ -628,10 +640,10 @@ class GpuSpriteBaker:
 
             font = QFont("Microsoft YaHei UI")
             font.setPixelSize(max(9, int(round(rf * 1.04))))
-            font.setWeight(QFont.Bold)
+            font.setWeight(QFont.Weight.Bold)
             p.setFont(font)
             p.setPen(QColor(246, 255, 252, 252) if is_act else QColor(220, 238, 248, 242))
-            p.drawText(QRectF(0, 0, sz, sz), Qt.AlignCenter, str(cap_idx))
+            p.drawText(QRectF(0, 0, sz, sz), Qt.AlignmentFlag.AlignCenter, str(cap_idx))
 
         p.end()
         u0, v0, u1, v1, uw, uh = self.atlas.ensure_qimage(key, img)
@@ -653,6 +665,7 @@ class D3D11FrameLockedOverlay:
         self.db = db
         self.engine = engine
         self._compass_smoother = _StarCompassSmoother()
+        self._center_alert = follow.CenterAlert()
         self._overworld_base = None
         self.gps = gps if gps is not None else engine.gps
         self.web_port = web_port
@@ -686,6 +699,7 @@ class D3D11FrameLockedOverlay:
         self._cur_rect: tuple[int, int, int, int] = (0, 0, 1920, 1080)
         self._last_present_inst: int = 0
         self._last_present_blit: bool = False
+        self._last_swp_err: int = 0
         self._mouse_xy: tuple[float, float] = (-100.0, -100.0)
         self._hovered_poi: dict[str, Any] | None = None
         self._rendered_pois: list[tuple[float, float, float, dict[str, Any]]] = []
@@ -1139,7 +1153,10 @@ class D3D11FrameLockedOverlay:
             snap = self.engine.get_snapshot()
             if snap.mode == "big_map" and snap.big_map_view is not None:
                 bv = snap.big_map_view
-                was_completed = self.gps.get_snapshot().completed
+                previous = self.gps.get_snapshot()
+                if (previous.segment_break_pending and previous.area_id != bv.area_id and is_enabled("route_segments")):
+                    self.engine.push_toast("请返回当前路线所在地图", "在同一地图中添加传送分段", kind="gps_step")
+                    return
                 npx, npy = bv.viewport_to_native(mx, my)
                 self._update_hover(mx, my)
                 hit = self._hovered_poi
@@ -1151,7 +1168,7 @@ class D3D11FrameLockedOverlay:
                 else:
                     self.gps.add_waypoint_native(bv.area_id, npx, npy, snap_poi_radius_px=28.0 * bv.scale,
                                                  visible_only=True, fork_if_completed=True)
-                if was_completed:
+                if previous.completed and self.gps.get_snapshot().route_id != previous.route_id:
                     gs_new = self.gps.get_snapshot()
                     self.engine.push_toast(
                         f"已开启独立新线 · {gs_new.route_name}",
@@ -1189,7 +1206,8 @@ class D3D11FrameLockedOverlay:
         return False
 
     def build_gpu_instances(
-        self, baker: GpuSpriteBaker, snap: VisionSnapshot, w: float, h: float, *, use_atw: bool = False
+        self, baker: GpuSpriteBaker, snap: VisionSnapshot, w: float, h: float, *, use_atw: bool = False,
+        _base_only: bool = False,
     ) -> np.ndarray | None:
         ui_scale = max(0.80, min(1.55, h / 1080.0))
         rows: list[list[float]] = []
@@ -1218,6 +1236,13 @@ class D3D11FrameLockedOverlay:
             max_nx = live_left + (w + pad_scr) * scale
             min_ny = live_top - pad_scr * scale
             max_ny = live_top + (h + pad_scr) * scale
+
+            fog, discoveries = sweep_footprint.map_layer(
+                self.db, aid, live_left, live_top, inv_scale, right_limit, h, ui_scale)
+            if fog:
+                image, x, y, width, height = fog
+                uv = baker.atlas.ensure_dynamic_qimage(("sweep_footprint",), image)
+                rows.append([x, y, width, height, *uv[:4], 1., right_limit, 0., 0.])
 
             # 1. SDF Dual-Stroke Anti-Aliased Routes + Equidistant Arrowheads
             if self.db.show_routes and self.db.routes_by_area.get(aid):
@@ -1344,8 +1369,22 @@ class D3D11FrameLockedOverlay:
                         singles_raw: list[tuple[int, dict[str, Any], float, float]] = []
                         clusters: dict[tuple[str, int, int], list[tuple[float, float, dict[str, Any]]]] = {}
 
+                        collect_zone_mode = getattr(self.db, "collect_display_mode", "points") == "zones"
+                        zone_multi_ids: set[str] = set()
+                        collect_zones_vis: list[dict[str, Any]] = []
+                        if collect_zone_mode and vis_indices.size > 0:
+                            vis_collects = [pois[int(i)] for i in vis_indices if pois[int(i)].get("collect_file")]
+                            if vis_collects:
+                                for z in build_collect_zones(vis_collects, max_dist_m=60.0):
+                                    if z["count"] >= 2:
+                                        collect_zones_vis.append(z)
+                                        for m in z["members"]:
+                                            zone_multi_ids.add(m["id"])
+
                         for idx_raw in vis_indices:
                             poi = pois[int(idx_raw)]
+                            if zone_multi_ids and poi["id"] in zone_multi_ids:
+                                continue
                             nx = float(npx_arr[idx_raw])
                             ny = float(npy_arr[idx_raw])
                             is_priority = (
@@ -1388,6 +1427,15 @@ class D3D11FrameLockedOverlay:
                             cell_w = cell_h = 8
                         origin_x, origin_y = live_left * inv_scale, live_top * inv_scale
                         bounds = origin_x, origin_y, origin_x + min(w, right_limit), origin_y + h
+
+                        for z in collect_zones_vis:
+                            ring_r = max(28, min(104, round(z["radius_native"] * inv_scale + 16)))
+                            icon_r = max(13, round(base_r_int * 1.25))
+                            zargs = (z["icon_url"], z["name"], z["count"], z["cat"], ring_r, icon_r, max(11, font_px))
+                            zimg, zax, zay = collect_zone_sprite(*zargs)
+                            zu0, zv0, zu1, zv1, zsw, zsh = baker.atlas.ensure_qimage(("collect_zone", *zargs), zimg)
+                            cached_sng.append((zu0, zv0, zu1, zv1, zsw, zsh, zax, zay,
+                                               z["cx"], z["cy"], icon_r, z["members"][0], None, 0))
 
                         for _, poi, nx, ny in singles_raw:
                             is_hov = (hov_id is not None) and (poi["id"] == hov_id)
@@ -1490,6 +1538,10 @@ class D3D11FrameLockedOverlay:
                 rows.append([lx, ly, float(lw), float(lh), lu0, lv0, lu1, lv1, 1.0, right_limit, 0.0, 0.0])
             rows[leader_start:leader_start] = leaders
 
+            for image, x, y in discoveries:
+                u0, v0, u1, v1, sw, sh = baker.atlas.ensure_qimage(("sweep_kibo", image.width()), image)
+                rows.append([x, y, sw, sh, u0, v0, u1, v1, 1., right_limit, 0., 0.])
+
             # 2.5 Active GPS Multi-Checkpoint Path & Numbered Beacons on Big Map (shares exact live_left/live_top/inv_scale!)
             self._append_bigmap_gps_instances(
                 baker, snap, view, live_left, live_top, inv_scale, w, h, ui_scale, right_limit, rows
@@ -1499,7 +1551,9 @@ class D3D11FrameLockedOverlay:
             self._append_top_capsule_instances(baker, snap, w, ui_scale, rows)
 
         elif snap.mode == "overworld":
-            rows.extend(self._compass_rows(baker, snap.star_compass, w, h))
+            if not _base_only:
+                self._center_alert.sample(snap, self.db, time.perf_counter())
+                rows.extend(self._compass_rows(baker, snap.star_compass, w, h))
             if self.db.overlay_minimap_gps_enabled:
                 self._append_overworld_minimap_gps_instances(baker, snap, w, h, ui_scale, rows)
                 self._append_overworld_indicator(baker, snap, w, h, ui_scale, rows)
@@ -1508,7 +1562,7 @@ class D3D11FrameLockedOverlay:
         elif self.interactive or self.gps_draw_mode:
             self._append_top_capsule_instances(baker, snap, w, ui_scale, rows)
 
-        if snap.recent_toasts:
+        if snap.recent_toasts and (self.interactive or self.gps_draw_mode or not should_hide_passive_hud(self.db)):
             self._append_toast_instances(baker, list(snap.recent_toasts), w, ui_scale, rows)
 
         # Render live mint-cyan reticle ring around the REAL local 165Hz mouse cursor during F6 GPS drawing
@@ -1544,6 +1598,9 @@ class D3D11FrameLockedOverlay:
             return
 
         wps = gs.waypoints
+        segmented = gs.segmented
+        if segmented:
+            from .modules.route_segments import RGB
         act_idx = len(wps) if gs.completed else min(gs.active_idx, len(wps) - 1)
 
         scr_pts = [((wp.npx - live_left) * inv_scale, (wp.npy - live_top) * inv_scale) for wp in wps]
@@ -1554,7 +1611,8 @@ class D3D11FrameLockedOverlay:
         arrow_rows: list[list[float]] = []
 
         # Live lead segment from player's current position -> active target checkpoint
-        if not gs.completed and snap.player_known and snap.active_area_id == view.area_id and act_idx < len(scr_pts):
+        if (not gs.completed and snap.player_known and snap.active_area_id == view.area_id
+                and act_idx < len(scr_pts) and not gs.waiting_for_transfer(snap.player_wx, snap.player_wz)):
             px_s = (snap.player_npx - live_left) * inv_scale
             py_s = (snap.player_npy - live_top) * inv_scale
             tx_s, ty_s = scr_pts[act_idx]
@@ -1571,15 +1629,19 @@ class D3D11FrameLockedOverlay:
 
         # Segments between checkpoints 1 -> 2 -> 3 ...
         for i in range(len(scr_pts) - 1):
+            if not gs.connected(i):
+                continue
             x0, y0 = scr_pts[i]
             x1, y1 = scr_pts[i + 1]
             is_past = i < act_idx
+            color = RGB[wps[i].segment_id % len(RGB)] if segmented else None
             if is_past:
                 past_op = 0.56 if gs.completed else 0.38
-                rows.append([x0, y0, x1, y1, 0.36, 0.76, 0.92, 1.95 * ui_scale, past_op, right_limit, 1.0, 1.05 * ui_scale])
+                rows.append([x0, y0, x1, y1, *(color or (0.36, 0.76, 0.92)), 1.95 * ui_scale,
+                             past_op, right_limit, 1.0, 1.05 * ui_scale])
             else:
                 is_immediate = i == act_idx
-                cr, cg, cb = (0.30, 0.95, 0.75) if is_immediate else (0.37, 0.76, 0.95)
+                cr, cg, cb = color or ((0.30, 0.95, 0.75) if is_immediate else (0.37, 0.76, 0.95))
                 op = 0.96 if is_immediate else 0.78
                 rows.append([x0, y0, x1, y1, cr, cg, cb, outer_hw, op, right_limit, 1.0, inner_hw])
                 seg_l = math.hypot(x1 - x0, y1 - y0)
@@ -1629,18 +1691,24 @@ class D3D11FrameLockedOverlay:
                 ly = (sy - half_c - lh - 2.0) if subpx else round(sy - half_c - lh - 2.0)
                 rows.append([lx, ly, float(lw), float(lh), lu0, lv0, lu1, lv1, 0.95 if use_pill else 0.86, right_limit, 0.0, 0.0])
 
-    @staticmethod
-    def _compass_rows(baker, state, w, h):
-        for sprite in compass_sprites(state, w, h):
+    def _sample_hud(self, snap, now):
+        return (self._compass_smoother.sample(snap, self.db, now),
+                self._center_alert.sample(snap, self.db, now))
+
+    def _compass_rows(self, baker, state, w, h):
+        for sprite in compass_sprites(state, w, h, *follow.compass_layout(self.db)):
             u0, v0, u1, v1, sw, sh = baker.atlas.ensure_qimage(("star_compass", sprite.image.cacheKey()), sprite.image)
             yield [sprite.cx, sprite.cy, sw, sh, u0, v0, u1, v1, sprite.opacity, w, 3.0, math.radians(sprite.rotation)]
+        if self._center_alert.state:
+            image, x, y, alpha = follow.alert_sprite(self._center_alert.state, w, h)
+            uv = baker.atlas.ensure_dynamic_qimage(("center_alert", image.width()), image)
+            yield [x, y, image.width(), image.height(), *uv[:4], alpha, w, 0., 0.]
 
     def _live_instances(self, baker, snap, w, h, *, rebuild):
         if snap.mode != "overworld":
             return self.build_gpu_instances(baker, snap, w, h)
         if rebuild:
-            base = replace(snap, star_compass=StarCompassState())
-            self._overworld_base = self.build_gpu_instances(baker, base, w, h)
+            self._overworld_base = self.build_gpu_instances(baker, snap, w, h, _base_only=True)
         rows = list(self._compass_rows(baker, self._compass_smoother.state, w, h))
         if not rows:
             return self._overworld_base
@@ -1677,6 +1745,14 @@ class D3D11FrameLockedOverlay:
 
         cx, cy = float(ov["cx"]), float(ov["cy"])
         radius, no_clip = ov["r_clip"], w + 64.0
+        if "free_segments" in ov:
+            for ax, ay, bx, by in ov["free_segments"]:
+                rows.append([ax, ay, bx, by, .29, .95, .81, 2.0 * mm_u, .88, no_clip, 1., 1.12 * mm_u])
+            if ov["in_disc"]:
+                sprite = baker.get_gps_waypoint_badge(ov["active_index"], "minimap_target",
+                                                      max(7, round(8 * ui_scale)))
+                _append_disc_sprite(rows, sprite[:6], ov["tx_clip"], ov["ty_clip"], cx, cy, radius, no_clip)
+            return
 
         def marks(kind, size):
             for number, x, y in ov[kind]:
@@ -1684,9 +1760,18 @@ class D3D11FrameLockedOverlay:
                 _append_disc_sprite(rows, sprite, x, y, cx, cy, radius, no_clip)
 
         marks("minimap_ghost", 6.0)
+        color = None
+        if "segment_id" in ov and is_enabled("route_segments"):
+            from .modules.route_segments import RGB
+            color = RGB[ov["segment_id"] % len(RGB)]
+            if ov["transferring"]:
+                label = f"传送至下段起点 #{ov['active_index']}"
+                u0, v0, u1, v1, lw, lh = baker.get_label(label, "gps_rim", max(9, round(11 * ui_scale)), pill_card=True)
+                rows.append([round(cx - lw / 2), round(cy + radius * .5), lw, lh, u0, v0, u1, v1, .96, no_clip, 0.0, 0.0])
+                return
         lane_alpha = self.db.minimap_lane_opacity
         for ax, ay, bx, by in ov["lane_dashes"]:
-            rows.append([ax, ay, bx, by, 0.40, 0.96, 0.82, 1.18 * mm_u,
+            rows.append([ax, ay, bx, by, *(color or (0.40, 0.96, 0.82)), 1.18 * mm_u,
                          lane_alpha, no_clip, 1.0, 0.70 * mm_u])
         if ov["lane_exit_marker"] is not None:
             sprite = baker.get_minimap_marker("lane_exit_marker", 0, max(4, round(7.5 * ui_scale)))
@@ -1705,7 +1790,7 @@ class D3D11FrameLockedOverlay:
             nx0, ny0, nx1, ny1 = nxt_seg
             rows.append([
                 float(nx0), float(ny0), float(nx1), float(ny1),
-                0.37, 0.76, 0.95, 1.85 * ui_scale,
+                *(color or (0.37, 0.76, 0.95)), 1.85 * ui_scale,
                 0.68, no_clip, 1.0, 0.95 * ui_scale,
             ])
         marks("minimap_upcoming", 6.5)
@@ -1718,7 +1803,7 @@ class D3D11FrameLockedOverlay:
         if vec_len >= 4.0:
             rows.append([
                 sx0, sy0, tx, ty,
-                0.30, 0.95, 0.75, 2.40 * ui_scale,
+                *(color or (0.30, 0.95, 0.75)), 2.40 * ui_scale,
                 0.95, no_clip, 1.0, 1.32 * ui_scale,
             ])
 
@@ -1750,6 +1835,8 @@ class D3D11FrameLockedOverlay:
     def _append_overworld_indicator(
         self, baker: GpuSpriteBaker, snap: VisionSnapshot, w: float, h: float, ui_scale: float, rows: list[list[float]]
     ) -> None:
+        if should_hide_passive_hud(self.db):
+            return
         gps_snap = self.gps.get_snapshot() if self.gps is not None else None
         has_active_gps = bool(
             gps_snap is not None
@@ -1769,6 +1856,8 @@ class D3D11FrameLockedOverlay:
             dm = math.hypot(wp.wx - snap.player_wx, wp.wz - snap.player_wz)
             rem_txt = f" · 总余 {gps_snap.remaining_m:.0f}m" if len(gps_snap.waypoints) - gps_snap.active_idx > 1 else ""
             label = f"GPS #{gps_snap.active_idx + 1}/{len(gps_snap.waypoints)} · {wp_lbl} {dm:.0f}m{rem_txt}"
+            if gps_snap.waiting_for_transfer(snap.player_wx, snap.player_wz):
+                label = f"GPS · 传送至下段起点 #{act_i + 1}{rem_txt}"
         elif snap.player_known:
             label = f"{OVERLAY_TITLE} · {snap.active_area_name}"
         elif gps_snap is not None and gps_snap.active:
@@ -1781,15 +1870,15 @@ class D3D11FrameLockedOverlay:
             font = QFont("Microsoft YaHei UI")
             font.setPixelSize(round(10.5 * ui_scale))
             if has_active_gps:
-                font.setWeight(QFont.DemiBold)
+                font.setWeight(QFont.Weight.DemiBold)
             fm = QFontMetricsF(font)
             tw = math.ceil(fm.horizontalAdvance(label))
             bw = tw + round(24 * ui_scale)
             bh = round(20 * ui_scale)
-            img = QImage(bw, bh, QImage.Format_ARGB32_Premultiplied)
+            img = QImage(bw, bh, QImage.Format.Format_ARGB32_Premultiplied)
             img.fill(0)
             p = QPainter(img)
-            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p.setFont(font)
             box = QRectF(0.5, 0.5, bw - 1.0, bh - 1.0)
             bd_c = QColor(74, 242, 194, 110) if has_active_gps else QColor(220, 234, 246, 28)
@@ -1797,11 +1886,11 @@ class D3D11FrameLockedOverlay:
             p.setBrush(QBrush(QColor(10, 19, 25, 195 if has_active_gps else 142)))
             p.drawRoundedRect(box, 9.5 * ui_scale, 9.5 * ui_scale)
             dot_c = QColor("#4AF2C2") if has_active_gps else (QColor("#3CC896") if snap.player_known else QColor("#8FA3B5"))
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(dot_c))
             p.drawEllipse(QPointF(9.5 * ui_scale, bh * 0.5), 3.2 * ui_scale, 3.2 * ui_scale)
             p.setPen(QColor(238, 252, 248, 246) if has_active_gps else QColor(225, 236, 245, 210))
-            p.drawText(QRectF(16.5 * ui_scale, 0, tw + 4, bh), Qt.AlignVCenter | Qt.AlignLeft, label)
+            p.drawText(QRectF(16.5 * ui_scale, 0, tw + 4, bh), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
             p.end()
             u0, v0, u1, v1, pw, ph = baker.bake_custom_pill(key, img)
         else:
@@ -1820,6 +1909,8 @@ class D3D11FrameLockedOverlay:
     def _append_top_capsule_instances(
         self, baker: GpuSpriteBaker, snap: VisionSnapshot, w: float, ui_scale: float, rows: list[list[float]]
     ) -> None:
+        if not (self.interactive or self.gps_draw_mode) and should_hide_passive_hud(self.db):
+            return
         gs_cur = self.gps.get_snapshot() if self.gps is not None else None
         gps_cnt = len(gs_cur.waypoints) if gs_cur is not None else 0
         gps_done = bool(gs_cur.completed) if gs_cur is not None else False
@@ -1840,25 +1931,25 @@ class D3D11FrameLockedOverlay:
             if key not in baker.atlas.entries:
                 font = QFont("Microsoft YaHei UI")
                 font.setPixelSize(round(11.5 * ui_scale))
-                font.setWeight(QFont.Medium)
+                font.setWeight(QFont.Weight.Medium)
                 fm = QFontMetricsF(font)
                 tw = math.ceil(fm.horizontalAdvance(hint))
                 bw = tw + round(26 * ui_scale)
                 bh = round(26 * ui_scale)
-                img = QImage(bw, bh, QImage.Format_ARGB32_Premultiplied)
+                img = QImage(bw, bh, QImage.Format.Format_ARGB32_Premultiplied)
                 img.fill(0)
                 p = QPainter(img)
-                p.setRenderHint(QPainter.Antialiasing, True)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 p.setFont(font)
                 rc = QRectF(1.0, 1.0, bw - 2.0, bh - 2.0)
                 p.setPen(QPen(QColor(225, 238, 248, 36), 1.0))
                 p.setBrush(QBrush(QColor(12, 19, 26, 178)))
                 p.drawRoundedRect(rc, bh * 0.48, bh * 0.48)
-                p.setPen(Qt.NoPen)
+                p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QBrush(QColor("#3CC896")))
                 p.drawEllipse(QPointF(11.0 * ui_scale, bh * 0.5), 3.0 * ui_scale, 3.0 * ui_scale)
                 p.setPen(QColor(226, 236, 245, 235))
-                p.drawText(QRectF(18.5 * ui_scale, 0, tw + 4, bh), Qt.AlignVCenter | Qt.AlignLeft, hint)
+                p.drawText(QRectF(18.5 * ui_scale, 0, tw + 4, bh), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hint)
                 p.end()
                 u0, v0, u1, v1, pw, ph = baker.bake_custom_pill(key, img)
             else:
@@ -1870,7 +1961,7 @@ class D3D11FrameLockedOverlay:
 
         font = QFont("Microsoft YaHei UI")
         font.setPixelSize(round(11.5 * ui_scale))
-        font.setWeight(QFont.DemiBold)
+        font.setWeight(QFont.Weight.DemiBold)
         fm = QFontMetricsF(font)
         btn_h = round(23 * ui_scale)
         gap = round(5 * ui_scale)
@@ -1943,10 +2034,10 @@ class D3D11FrameLockedOverlay:
             round(ui_scale, 2),
         )
         if key not in baker.atlas.entries:
-            img = QImage(bar_w, bar_h, QImage.Format_ARGB32_Premultiplied)
+            img = QImage(bar_w, bar_h, QImage.Format.Format_ARGB32_Premultiplied)
             img.fill(0)
             p = QPainter(img)
-            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p.setFont(font)
             p.setPen(QPen(QColor(225, 238, 250, 42), 1.0))
             p.setBrush(QBrush(QColor(11, 18, 24, 224)))
@@ -1970,7 +2061,7 @@ class D3D11FrameLockedOverlay:
                 p.setBrush(QBrush(bg))
                 p.drawRoundedRect(rc, btn_h * 0.46, btn_h * 0.46)
                 p.setPen(fg)
-                p.drawText(rc, Qt.AlignCenter, lbl)
+                p.drawText(rc, Qt.AlignmentFlag.AlignCenter, lbl)
                 cx += cw + gap
             p.end()
             u0, v0, u1, v1, pw, ph = baker.bake_custom_pill(key, img)
@@ -2003,15 +2094,15 @@ class D3D11FrameLockedOverlay:
             if key not in baker.atlas.entries:
                 font = QFont("Microsoft YaHei UI")
                 font.setPixelSize(round(11.5 * ui_scale))
-                font.setWeight(QFont.Medium)
+                font.setWeight(QFont.Weight.Medium)
                 fm = QFontMetricsF(font)
                 tw = math.ceil(fm.horizontalAdvance(line))
                 bw = tw + round(24 * ui_scale)
                 bh = round(28 * ui_scale)
-                img = QImage(bw, bh, QImage.Format_ARGB32_Premultiplied)
+                img = QImage(bw, bh, QImage.Format.Format_ARGB32_Premultiplied)
                 img.fill(0)
                 p = QPainter(img)
-                p.setRenderHint(QPainter.Antialiasing, True)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 p.setFont(font)
                 accent = (
                     QColor("#4AF2C2")
@@ -2028,7 +2119,7 @@ class D3D11FrameLockedOverlay:
                 p.setBrush(QBrush(QColor(11, 18, 25, 224)))
                 p.drawRoundedRect(rc, bh * 0.48, bh * 0.48)
                 p.setPen(QColor(235, 243, 250, 245))
-                p.drawText(rc, Qt.AlignCenter, line)
+                p.drawText(rc, Qt.AlignmentFlag.AlignCenter, line)
                 p.end()
                 u0, v0, u1, v1, pw, ph = baker.bake_custom_pill(key, img)
             else:
@@ -2065,6 +2156,10 @@ class D3D11FrameLockedOverlay:
         except Exception:
             return None
 
+    def _sync_gps_editing(self, enabled: bool) -> None:
+        if self.gps is not None and is_enabled("route_editing"):
+            self.gps.set_editing_mode(enabled, source="overlay")
+
     def _apply_input_requests(self, foreground: bool) -> bool:
         """Consume queued F6/F8 requests on the HWND thread, including on focus loss."""
         if not foreground:
@@ -2084,6 +2179,8 @@ class D3D11FrameLockedOverlay:
             self._want_interactive = self._want_gps_draw = None
 
         new_modes = self.interactive, self.gps_draw_mode
+        if new_modes[1] != old_modes[1]:
+            self._sync_gps_editing(self.gps_draw_mode)
         if new_modes != old_modes:
             self._hovered_poi = None
             self._ui_dirty = True
@@ -2130,26 +2227,53 @@ class D3D11FrameLockedOverlay:
         except win32gui.error:
             return False
 
-    def _set_overlay_visible(self, visible: bool, *, topmost: bool = False) -> None:
+    def _set_overlay_visible(self, visible: bool, *, topmost: bool = False, reset_surface: bool = False) -> None:
         if visible == self._visible and not (visible and topmost):
             return
         hwnd = wintypes.HWND(self._hwnd)
         if visible:
             if topmost:
-                # Cross-band promotion from visible non-topmost to topmost can drop a DComp
-                # WS_EX_NOREDIRECTIONBITMAP surface on Win11 unless the surface is hidden first.
-                swp_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+                swp_flags = (
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+                    | win32con.SWP_SHOWWINDOW | win32con.SWP_NOOWNERZORDER
+                )
+                is_real = False
                 try:
-                    if (self._visible and win32gui.IsWindow(self._hwnd)
+                    is_real = bool(self._hwnd and win32gui.IsWindow(self._hwnd))
+                    if (reset_surface and getattr(self, "_win11", False) and self._visible and is_real
                             and not (win32gui.GetWindowLong(self._hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)):
-                        self._u32.ShowWindow(hwnd, SW_HIDE)
+                        # Refresh frame without hiding the HWND first; hiding before a non-activating
+                        # topmost promote on Win10/11 can drop the overlay behind a foreground game.
                         swp_flags |= SWP_FRAMECHANGED
                 except win32gui.error:
                     pass
                 # Foreground activation must raise above fullscreen/topmost game & streaming windows atomically.
+                ctypes.set_last_error(0)
                 self._visible = bool(self._u32.SetWindowPos(
                     hwnd, HWND_TOPMOST, 0, 0, 0, 0, swp_flags
                 ))
+                self._last_swp_err = 0 if self._visible else int(ctypes.get_last_error() or 0)
+                if self._visible and is_real:
+                    try:
+                        ex = win32gui.GetWindowLong(self._hwnd, GWL_EXSTYLE)
+                        if isinstance(ex, int) and not (ex & WS_EX_TOPMOST):
+                            self._u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+                            self._u32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+                            self._u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+                            self._u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+                            ex_ptr = self._u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                            if isinstance(ex_ptr, int) and not (ex_ptr & WS_EX_TOPMOST):
+                                ctypes.set_last_error(0)
+                                self._u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_ptr | WS_EX_TOPMOST)
+                                ok2 = bool(self._u32.SetWindowPos(
+                                    hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+                                    | win32con.SWP_SHOWWINDOW | SWP_FRAMECHANGED | win32con.SWP_NOOWNERZORDER
+                                ))
+                                self._visible = ok2
+                                self._last_swp_err = 0 if ok2 else int(ctypes.get_last_error() or 0)
+                    except win32gui.error:
+                        pass
             else:
                 # Background show preserves the verified Z-order directly above the unfocused game.
                 self._visible = bool(self._u32.SetWindowPos(
@@ -2160,6 +2284,21 @@ class D3D11FrameLockedOverlay:
             self._u32.ShowWindow(hwnd, SW_HIDE)
             self._visible = False
         self._ui_dirty = True
+
+    def _raise_overlay_non_activating(self, target_hwnd: int) -> None:
+        """Last-resort non-activating raise above a foreground target without stealing game focus."""
+        self._place_background_overlay(target_hwnd)
+        hwnd = wintypes.HWND(self._hwnd)
+        self._u32.SetWindowPos(
+            hwnd, wintypes.HWND(0), 0, 0, 0, 0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+            | win32con.SWP_SHOWWINDOW | win32con.SWP_NOOWNERZORDER,
+        )
+        try:
+            if self._needs_foreground_raise(target_hwnd):
+                self._u32.BringWindowToTop(hwnd)
+        except Exception:
+            pass
 
     def _needs_foreground_raise(self, target_hwnd: int) -> bool:
         try:
@@ -2231,10 +2370,10 @@ class D3D11FrameLockedOverlay:
         probe = self._probe_overlay_window_state(target_hwnd)
         log.info(
             "投影采集 %s foreground=%s visible=%s place=%s wda=%s present=0x%08X "
-            "win_vis=%s above=%s ov_top=%s tg_top=%s tg_fs=%s fg=%s cloaked=%s inst=%d blit=%s ov_rect=%s",
+            "win_vis=%s above=%s ov_top=%s tg_top=%s tg_fs=%s fg=%s cloaked=%s swp_err=%d inst=%d blit=%s ov_rect=%s",
             *status, self._wda_excluded, self.wgc_info["present_hr"] & 0xFFFFFFFF,
             probe["win_vis"], probe["above"], probe["ov_top"], probe["tg_top"],
-            probe["tg_fs"], probe["fg"], probe["cloaked"],
+            probe["tg_fs"], probe["fg"], probe["cloaked"], int(getattr(self, "_last_swp_err", 0)),
             self._last_present_inst, self._last_present_blit, probe["ov_rect"],
         )
 
@@ -2283,8 +2422,9 @@ class D3D11FrameLockedOverlay:
             }
             self._present(gpu, False, None)
             baker = GpuSpriteBaker(gpu.atlas)
-            log.info("投影初始化 win11=%s WGC=%s DXGI=%s WDA=%s", self._win11,
-                     self.wgc_info["available"], gpu.dupl_available, self._wda_excluded)
+            log.info("投影初始化 win11=%s WGC=%s DXGI=%s WDA=%s adapter=%s", self._win11,
+                     self.wgc_info["available"], gpu.dupl_available, self._wda_excluded,
+                     self.gpu_adapter_name)
         except Exception as exc:
             log.exception("D3D11 投影初始化失败")
             self.init_error = str(exc)
@@ -2306,8 +2446,10 @@ class D3D11FrameLockedOverlay:
         dupl_unavail_streak = 0
         capture_status = None
         next_status_log = 0.0
+        fg_topmost_sticky = False
+        next_fg_retry_mono = 0.0
         next_vision_mono = 0.
-        last_compass = StarCompassState()
+        last_compass = (StarCompassState(), None)
         last_base_key = None
         last_overworld_instances = None
         session = diagnostics.current()
@@ -2337,6 +2479,7 @@ class D3D11FrameLockedOverlay:
 
                 if found is None or vp_info is None:
                     self._compass_smoother.update(StarCompassState(), t_loop0)
+                    self._center_alert.reset()
                     if self._visible or was_locked_blit:
                         self._present(gpu, False, None)
                         self._set_overlay_visible(False)
@@ -2379,29 +2522,73 @@ class D3D11FrameLockedOverlay:
                 place_mode = "bg_sameband"
                 if is_fg:
                     if self._target_needs_topmost(target_hwnd):
-                        need_raise = focus_changed or not self._visible or self._needs_foreground_raise(target_hwnd)
+                        need_raise = focus_changed or not self._visible or (
+                            t_loop0 >= next_fg_retry_mono and self._needs_foreground_raise(target_hwnd)
+                        )
                         if aligned and need_raise:
-                            self._set_overlay_visible(True, topmost=True)
+                            self._set_overlay_visible(True, topmost=True, reset_surface=focus_changed)
+                            if self._visible and self._needs_foreground_raise(target_hwnd):
+                                self._raise_overlay_non_activating(target_hwnd)
+                                next_fg_retry_mono = t_loop0 + 0.25
+                            else:
+                                next_fg_retry_mono = 0.0
                             gpu.commit_composition()
                         elif not aligned:
                             self._set_overlay_visible(False)
                         place_mode = "fg_topmost"
                     else:
-                        same_band_ok = aligned and self._place_background_overlay(target_hwnd)
-                        if same_band_ok and not self._needs_foreground_raise(target_hwnd):
-                            was_vis = self._visible
-                            self._set_overlay_visible(True, topmost=False)
-                            if focus_changed or not was_vis:
+                        if focus_changed:
+                            fg_topmost_sticky = False
+                            next_fg_retry_mono = 0.0
+                        if not aligned:
+                            self._set_overlay_visible(False)
+                            fg_topmost_sticky = False
+                            place_mode = "fg_unaligned"
+                        elif fg_topmost_sticky:
+                            # Already promoted above this foreground target; do NOT demote back to NOTOPMOST
+                            # on the next frame (which previously caused a 165Hz demote/promote fight).
+                            need_retry = not self._visible or (
+                                t_loop0 >= next_fg_retry_mono and self._needs_foreground_raise(target_hwnd)
+                            )
+                            if need_retry:
+                                self._set_overlay_visible(True, topmost=True, reset_surface=False)
+                                if self._visible and self._needs_foreground_raise(target_hwnd):
+                                    self._raise_overlay_non_activating(target_hwnd)
+                                    next_fg_retry_mono = t_loop0 + 0.25
+                                else:
+                                    next_fg_retry_mono = 0.0
                                 gpu.commit_composition()
-                            place_mode = "fg_sameband"
-                        elif aligned:
-                            self._set_overlay_visible(True, topmost=True)
-                            gpu.commit_composition()
                             place_mode = "fg_topmost_fallback"
                         else:
-                            self._set_overlay_visible(False)
-                            place_mode = "fg_unaligned"
+                            # Foreground same-band placement: only require being above the target,
+                            # not strictly adjacent (IME/system helper windows may sit in between).
+                            need_place = focus_changed or not self._visible or self._needs_foreground_raise(target_hwnd)
+                            if need_place:
+                                self._place_background_overlay(target_hwnd)
+                                if self._needs_foreground_raise(target_hwnd):
+                                    self._u32.SetWindowPos(
+                                        wintypes.HWND(self._hwnd), wintypes.HWND(0), 0, 0, 0, 0,
+                                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+                                        | win32con.SWP_SHOWWINDOW | win32con.SWP_NOOWNERZORDER,
+                                    )
+                            if not self._needs_foreground_raise(target_hwnd):
+                                was_vis = self._visible
+                                self._set_overlay_visible(True, topmost=False)
+                                if focus_changed or not was_vis:
+                                    gpu.commit_composition()
+                                place_mode = "fg_sameband"
+                            else:
+                                self._set_overlay_visible(True, topmost=True, reset_surface=focus_changed)
+                                if self._visible and self._needs_foreground_raise(target_hwnd):
+                                    self._raise_overlay_non_activating(target_hwnd)
+                                    next_fg_retry_mono = t_loop0 + 0.25
+                                else:
+                                    next_fg_retry_mono = 0.0
+                                gpu.commit_composition()
+                                fg_topmost_sticky = True
+                                place_mode = "fg_topmost_fallback"
                 else:
+                    fg_topmost_sticky = False
                     aligned = aligned and self._place_background_overlay(target_hwnd)
                     was_vis = self._visible
                     self._set_overlay_visible(aligned)
@@ -2518,6 +2705,7 @@ class D3D11FrameLockedOverlay:
 
                     if last_mode == "big_map" and snap.mode != "big_map" and (self.interactive or self.gps_draw_mode):
                         self.interactive = self.gps_draw_mode = False
+                        self._sync_gps_editing(False)
                         self._hovered_poi = None
                         self._apply_win32_passthrough(True, return_focus_hwnd=target_hwnd if is_fg else 0)
 
@@ -2527,7 +2715,7 @@ class D3D11FrameLockedOverlay:
                     last_gps_ver = cur_gps_ver
                     self._ui_dirty = False
                     t_p0 = time.perf_counter()
-                    compass = self._compass_smoother.sample(snap, self.db, t_p0)
+                    compass = self._sample_hud(snap, t_p0)
                     base_key = None
                     if snap.mode == "overworld":
                         base_key = (snap.active_area_id, snap.player_known, snap.player_wx, snap.player_wz,
@@ -2575,7 +2763,7 @@ class D3D11FrameLockedOverlay:
                 elif acq == "timeout":
                     now_t = time.perf_counter()
                     snap = self.engine.get_snapshot()
-                    compass = self._compass_smoother.sample(snap, self.db, now_t)
+                    compass = self._sample_hud(snap, now_t)
                     open_age = (now_t - snap.big_map_open_mono) if snap.big_map_open_mono > 0 else 99.0
                     animating = bool(snap.recent_toasts) or (
                         snap.mode == "big_map" and not (self.interactive or self.gps_draw_mode) and open_age <= 2.5
@@ -2621,6 +2809,7 @@ class D3D11FrameLockedOverlay:
                     time.sleep(0.008 if cap_tag == "window_printwindow" else 0.004)
         finally:
             try:
+                self._sync_gps_editing(False)
                 if self._hwnd:
                     self._custom_keys.release(self._u32)
                     self._u32.DestroyWindow(wintypes.HWND(self._hwnd))

@@ -560,6 +560,7 @@ class GpuSpriteAtlas:
 
     def reset(self) -> None:
         self.epoch += 1
+        self._dynamic_images = {}
         self.entries: dict[Any, tuple[float, float, float, float, int, int]] = {}
         self._cur_x = 2
         self._cur_y = 2
@@ -598,8 +599,24 @@ class GpuSpriteAtlas:
         if slot_h > self._row_h:
             self._row_h = slot_h
 
+        return self._upload_image(key, qimg, dst_x, dst_y, w, h)
+
+    def ensure_dynamic_qimage(self, key: Any, qimg: Any):
+        """Reuse a fixed-size slot when a cached map layer changes between visits."""
+        hit = self.entries.get(key)
+        if hit is None:
+            hit = self.ensure_qimage(key, qimg)
+        elif self._dynamic_images.get(key) != qimg.cacheKey():
+            x, y, _, _, w, h = hit
+            if (qimg.width(), qimg.height()) != (w, h):
+                raise ValueError("Dynamic atlas image changed size")
+            self._upload_image(key, qimg, int(x), int(y), w, h)
+        self._dynamic_images[key] = qimg.cacheKey()
+        return hit
+
+    def _upload_image(self, key, qimg, dst_x, dst_y, w, h):
         ptr = qimg.constBits()
-        ptr.setsize(qimg.byteCount())
+        ptr.setsize(qimg.sizeInBytes())
         bpl = int(qimg.bytesPerLine())
         raw_bytes = bytes(ptr)
         buf = (ctypes.c_ubyte * len(raw_bytes)).from_buffer_copy(raw_bytes)
